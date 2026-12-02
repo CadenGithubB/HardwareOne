@@ -1,0 +1,18 @@
+{
+  "board": "xiao_s3",
+  "features": {
+    "DISPLAY_TYPE": 1,
+    "ENABLE_BONDED_MODE": 1,
+    "ENABLE_CAMERA_SENSOR": 0,
+    "ENABLE_HTTPS": 1,
+    "ENABLE_LLM_BACKEND": 1,
+    "ENABLE_LLM_SOURCE_CM5": 1,
+    "ENABLE_LLM_SOURCE_ONBOARD": 0,
+    "ENABLE_MAPS": 0,
+    "ENABLE_MQTT": 0,
+    "I2C_FEATURE_LEVEL": 1,
+    "INPUT_DEVICE_TYPE": 0
+  },
+  "summary": "An SSD1306 display on external I2C, with Bluetooth, glasses and ring; camera, maps and the on-board model off.",
+  "title": "With an OLED display"
+}

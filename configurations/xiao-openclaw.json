@@ -1,0 +1,19 @@
+{
+  "board": "xiao_s3",
+  "features": {
+    "ENABLE_BLE_COEX_RECORDS": 0,
+    "ENABLE_BLUETOOTH": 0,
+    "ENABLE_BONDED_MODE": 1,
+    "ENABLE_HTTPS": 1,
+    "ENABLE_LLM_BACKEND": 1,
+    "ENABLE_LLM_SOURCE_CM5": 1,
+    "ENABLE_LLM_SOURCE_HTTP": 1,
+    "ENABLE_LLM_SOURCE_ONBOARD": 0,
+    "ENABLE_MQTT": 0
+  },
+  "sdkconfig": {
+    "CONFIG_BT_ENABLED": false
+  },
+  "summary": "The assistant answers over HTTP (OpenClaw) or from a Raspberry Pi; Bluetooth and the on-board model off to fit.",
+  "title": "Assistant over HTTP"
+}

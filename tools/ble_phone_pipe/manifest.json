@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "files": {
+    "libraries/BLE/src/BLEDevice.h": {
+      "before": "f504c61f420a546535fc110a5d69898b7f91f95c4f23aa7d8ebe2649ee919a27",
+      "after": "8493c324308d207beda7927d261c6aabe7ef82e76b0b1af480c5ac8edb41c83a"
+    },
+    "libraries/BLE/src/BLEDevice.cpp": {
+      "before": "e9d253a7b4bffe0feaacacd91ceccb54484054e8c3b6900da14463e635716bb7",
+      "after": "5970b2c819fbe02fcbe304af96cc3e2778ca20119a21e6e4240ec53270eebbb8"
+    },
+    "libraries/BLE/src/BLESecurity.h": {
+      "before": "4d0d24cf4fadc721687b4e42769ca6cc006023e2989b99fabf4b039489b46b41",
+      "after": "4d0d24cf4fadc721687b4e42769ca6cc006023e2989b99fabf4b039489b46b41"
+    },
+    "libraries/BLE/src/BLESecurity.cpp": {
+      "before": "d2472be03ba52b6b61aa060259473a86dc5103b6e664d1dc1e6aacaa756733a8",
+      "after": "d2472be03ba52b6b61aa060259473a86dc5103b6e664d1dc1e6aacaa756733a8"
+    },
+    "libraries/BLE/src/BLEClient.cpp": {
+      "before": "318e3d67dc1950adfa18fcb8f79781ecb569417e3ff525efe94557e82217ea57",
+      "after": "7c96809969d54317714f7eebc7a19a4b8b8f40fedbcdf6e173d9bdefa4bb51a2"
+    },
+    "libraries/BLE/src/BLEClient.h": {
+      "before": "3ecb21fa1273b7fc74b53a649cfff95325f08b03adeec0bebb72fb6133d94ba9",
+      "after": "1411b280a6c4fdb6a666f0f2ef04bf8b8c37a90030b0fbc12477bd436532a816"
+    }
+  },
+  "patch_sha256": "008e4a2b9e0fef423d9072c6c5b60b00a0351a43974aaeca3e59070858a64b71"
+}

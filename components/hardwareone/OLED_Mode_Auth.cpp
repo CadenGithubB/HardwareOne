@@ -1,0 +1,368 @@
+// ============================================================================
+// OLED Auth Mode - Login and Logout
+// ============================================================================
+// Merged from OLED_Mode_Login.cpp and OLED_Mode_Logout.cpp
+
+#include "OLED_Display.h"
+#include "System_BuildConfig.h"
+
+#if ENABLE_OLED_DISPLAY
+
+#include <Adafruit_SSD1306.h>
+#include "OLED_Utils.h"
+#include "OLED_UI.h"
+#include "System_User.h"
+#include "System_Utils.h"
+#include "System_Notifications.h"
+#include "System_Settings.h"
+#include "i2csensor_seesaw.h"
+#include "System_Debug.h"
+
+// ============================================================================
+// Login Mode
+// ============================================================================
+
+// Login state
+enum LoginField {
+  FIELD_USERNAME,
+  FIELD_PASSWORD,
+  FIELD_LOGIN_BUTTON
+};
+
+static LoginField sCurrentField = FIELD_USERNAME;
+static String sUsernameBuffer = "";
+static String sPasswordBuffer = "";
+static bool sLoginKeyboardActive = false;
+
+// Identity-boundary teardown. This is intentionally stronger than a normal
+// mode exit: a remote session replacement can happen while this mode is not
+// current, so every credential-bearing field must be erased independently of
+// navigation/onEnter hooks.
+static void resetLoginSessionState() {
+  sLoginKeyboardActive = false;
+  sCurrentField = FIELD_USERNAME;
+  secureClearString(sUsernameBuffer);
+  secureClearString(sPasswordBuffer);
+}
+
+// Login display function
+static void displayLoginMode() {
+  if (!oledDisplay) {
+    ERROR_SYSTEMF("[LOGIN_RENDER] FATAL: oledDisplay is null!");
+    return;
+  }
+  
+  // If keyboard is active, display it instead
+  if (oledKeyboardIsActive()) {
+    oledKeyboardDisplay(oledDisplay);
+    return;
+  }
+  
+  // Content starts after global header - compact layout for 44px content area
+  oledDisplay->setTextSize(1);
+  oledDisplay->setTextColor(DISPLAY_COLOR_WHITE);
+  
+  // Show current user if switching sessions (optional context line)
+  int yPos = OLED_CONTENT_START_Y;
+  if (isTransportAuthenticated(SOURCE_LOCAL_DISPLAY)) {
+    String currentUser = getTransportUser(SOURCE_LOCAL_DISPLAY);
+    oledDisplay->setCursor(0, yPos);
+    oledDisplay->print("User: ");
+    oledDisplay->println(currentUser);
+    yPos += 10;
+  }
+  
+  // A field that fits the row stays 12 px above the next one. A longer field,
+  // including the empty "_____ " mask, breaks inside the content band so the
+  // dash run keeps its own row and the Login row stays clear.
+  int y = OLED_CONTENT_START_Y + (isTransportAuthenticated(SOURCE_LOCAL_DISPLAY) ? 10 : 2);
+  char userLine[96];
+  snprintf(userLine, sizeof(userLine), "%sUser: %s", sCurrentField == FIELD_USERNAME ? ">" : " ",
+           sUsernameBuffer.length() > 0 ? sUsernameBuffer.c_str() : "_____");
+  y = oledDrawLoginField(oledDisplay, y, userLine, sCurrentField == FIELD_USERNAME);
+
+  char passLine[24];
+  if (sPasswordBuffer.length() > 0) {
+    char stars[9];
+    const size_t n = sPasswordBuffer.length() < 8 ? sPasswordBuffer.length() : 8;
+    memset(stars, '*', n);
+    stars[n] = '\0';
+    snprintf(passLine, sizeof(passLine), "%sPass: %s", sCurrentField == FIELD_PASSWORD ? ">" : " ", stars);
+  } else {
+    snprintf(passLine, sizeof(passLine), "%sPass: _____", sCurrentField == FIELD_PASSWORD ? ">" : " ");
+  }
+  y = oledDrawLoginField(oledDisplay, y, passLine, sCurrentField == FIELD_PASSWORD);
+
+  char loginLine[16];
+  snprintf(loginLine, sizeof(loginLine), "%s[Login]", sCurrentField == FIELD_LOGIN_BUTTON ? ">" : " ");
+  oledDrawLoginField(oledDisplay, y, loginLine, sCurrentField == FIELD_LOGIN_BUTTON);
+}
+
+// Login input handler
+static bool handleLoginModeInput(int deltaX, int deltaY, uint32_t newlyPressed) {
+  // Keyboard input is now handled centrally in processOledInput() before this is called.
+  // We only need to check for keyboard completion/cancellation to update our state.
+  if (sLoginKeyboardActive) {
+    if (oledKeyboardIsCompleted()) {
+      const char* input = oledKeyboardGetText();
+      if (sCurrentField == FIELD_USERNAME) {
+        sUsernameBuffer = String(input);
+      } else if (sCurrentField == FIELD_PASSWORD) {
+        sPasswordBuffer = String(input);
+      }
+      oledKeyboardReset();
+      sLoginKeyboardActive = false;
+      return true;
+    } else if (oledKeyboardIsCancelled()) {
+      oledKeyboardReset();
+      sLoginKeyboardActive = false;
+      // If cancelling from password, go back to username entry
+      if (sCurrentField == FIELD_PASSWORD) {
+        sCurrentField = FIELD_USERNAME;
+      }
+      return true;
+    }
+    // Keyboard still active - central dispatch already handled input
+    return false;
+  }
+  
+  // Rotary devices emit navigation events without joystick deflection or a
+  // button press. Keep those events so either wheel can select login fields.
+  if (newlyPressed == 0 && abs(deltaX) < JOYSTICK_DEADZONE && abs(deltaY) < JOYSTICK_DEADZONE &&
+      !gNavEvents.up && !gNavEvents.down) {
+    return false;
+  }
+  
+  bool handled = false;
+  
+  // Field selection mode
+  // Navigate between fields using centralized navigation events
+  if (gNavEvents.down) {
+    sCurrentField = (LoginField)((sCurrentField + 1) % 3);
+    handled = true;
+  } else if (gNavEvents.up) {
+    sCurrentField = (LoginField)((sCurrentField + 2) % 3);
+    handled = true;
+  }
+  
+  // A button: Select field or login
+  if (INPUT_CHECK(newlyPressed, INPUT_BUTTON_A)) {
+    if (sCurrentField == FIELD_LOGIN_BUTTON) {
+      // Attempt login
+      if (sUsernameBuffer.length() > 0 && sPasswordBuffer.length() > 0) {
+        // Authority publishes synchronously, while its UI consequences are
+        // deferred until this input callback unwinds. Keep only the audit name
+        // long enough to post the event, and erase both credentials here too;
+        // the owner-side boundary reset is the second line of defence.
+        String attemptedUser = sUsernameBuffer;
+        // The owner throttles the display under its attempt-table entry; a
+        // refusal there checked no password, so it posts no login event.
+        unsigned long lockoutRetryMs = 0;
+        if (loginTransport(SOURCE_LOCAL_DISPLAY, sUsernameBuffer, sPasswordBuffer,
+                           &lockoutRetryMs)) {
+          systemEventPost(SYSEVT_LOGIN_OK, attemptedUser.c_str(), "display");
+          resetLoginSessionState();
+          secureClearString(attemptedUser);
+          return true;
+        } else if (lockoutRetryMs > 0) {
+          secureClearString(attemptedUser);
+          char lockedText[24];
+          snprintf(lockedText, sizeof(lockedText), "Locked out %lus",
+                   (lockoutRetryMs + 999UL) / 1000UL);
+          oledToastShow(lockedText, oled_message::kErrorDurationMs, OledUiIcon::ERROR);
+        } else {
+          systemEventPost(SYSEVT_LOGIN_FAIL, attemptedUser.c_str(), "display");
+          secureClearString(attemptedUser);
+          oledToastShow("Invalid credentials", oled_message::kErrorDurationMs, OledUiIcon::ERROR);
+        }
+      } else {
+        oledToastShow("Enter user/pass", oled_message::kErrorDurationMs, OledUiIcon::ERROR);
+      }
+    } else {
+      // Launch keyboard for username or password
+      const char* initialText = "";
+      const char* title = "";
+      
+      if (sCurrentField == FIELD_USERNAME) {
+        title = "Enter Username:";
+        initialText = sUsernameBuffer.c_str();
+      } else if (sCurrentField == FIELD_PASSWORD) {
+        title = "Enter Password:";
+        initialText = sPasswordBuffer.c_str();
+      }
+      
+      const OledKeyboardDictationPolicy policy =
+          sCurrentField == FIELD_USERNAME
+              ? OledKeyboardDictationPolicy::ALLOW_PLAINTEXT
+              : OledKeyboardDictationPolicy::DENY;
+      oledKeyboardInit(title, initialText,
+                       sCurrentField == FIELD_PASSWORD ? static_cast<int>(kPublicPasswordMaxLen) : 32,
+                       policy, sCurrentField == FIELD_PASSWORD);
+      sLoginKeyboardActive = true;
+    }
+    handled = true;
+  }
+  
+  // B button: Block navigation when authentication is required and user not logged in
+  if (INPUT_CHECK(newlyPressed, INPUT_BUTTON_B)) {
+    if (gSettings.localDisplayRequireAuth && !isTransportAuthenticated(SOURCE_LOCAL_DISPLAY)) {
+      // Authentication is required and user is not logged in - block navigation
+      oledToastShow("Login required", oled_message::kErrorDurationMs, OledUiIcon::ERROR);
+      handled = true;
+    } else {
+      // User is authenticated or auth not required - allow back navigation
+      // Securely clear any entered credentials when leaving
+      secureClearString(sUsernameBuffer);
+      secureClearString(sPasswordBuffer);
+      sCurrentField = FIELD_USERNAME;
+    }
+    // Let default handler process B button for mode change
+  }
+  
+  return handled;
+}
+
+// Login availability check
+static bool isLoginModeAvailable(String* outReason) {
+  return true;
+}
+
+// ============================================================================
+// Logout Mode
+// ============================================================================
+
+// The logout screen keeps no state of its own. (It used to carry a "Session
+// ended" message with a timer, logoutMessageUntil, that nothing ever started:
+// the message could not show. Removed 2026-11-22; the OLED owner tears the
+// session UI down right after the logout.)
+void oledAuthModeResetSessionState() {
+  resetLoginSessionState();
+}
+
+// Display logout confirmation
+static void displayLogoutMode() {
+  if (!oledDisplay) return;
+  
+  oledDisplay->setTextSize(1);
+  oledDisplay->setTextColor(DISPLAY_COLOR_WHITE);
+  
+  // Header is rendered by the system - content starts at OLED_CONTENT_START_Y
+  int y = OLED_CONTENT_START_Y;
+  
+  // Normal logout prompt (if somehow we get here without being logged in)
+  String currentUser = getTransportUser(SOURCE_LOCAL_DISPLAY);
+  bool isAuthed = isTransportAuthenticated(SOURCE_LOCAL_DISPLAY);
+  
+  if (!isAuthed || currentUser.length() == 0) {
+    oledDisplay->setCursor(0, y);
+    oledDisplay->println("No active session");
+    y += 10;
+    oledDisplay->setCursor(0, y);
+    oledDisplay->println("Press B to return");
+    return;
+  }
+  
+  // Show logout confirmation prompt
+  oledDisplay->setCursor(0, y);
+  oledDisplay->print("Current user: ");
+  oledDisplay->println(currentUser);
+  y += 10;
+  oledDisplay->setCursor(0, y);
+  oledDisplay->println("Press A to confirm");
+  y += 10;
+  oledDisplay->setCursor(0, y);
+  oledDisplay->println("Press B to cancel");
+}
+
+// Handle logout input
+static bool handleLogoutModeInput(int deltaX, int deltaY, uint32_t newlyPressed) {
+  // Early return if no meaningful input
+  if (newlyPressed == 0 && abs(deltaX) < JOYSTICK_DEADZONE && abs(deltaY) < JOYSTICK_DEADZONE) {
+    return false;
+  }
+  
+  bool handled = false;
+  
+  // A button: Confirm logout
+  if (INPUT_CHECK(newlyPressed, INPUT_BUTTON_A)) {
+    String currentUser = getTransportUser(SOURCE_LOCAL_DISPLAY);
+    bool isAuthed = isTransportAuthenticated(SOURCE_LOCAL_DISPLAY);
+    
+    if (isAuthed && currentUser.length() > 0) {
+      // Publish logout now; the OLED owner applies its UI teardown immediately
+      // after this input callback unwinds, before the next render.
+      logoutTransport(SOURCE_LOCAL_DISPLAY);
+
+      DEBUG_SYSTEMF("[LOGOUT] User '%s' logged out from OLED", currentUser.c_str());
+      secureClearString(currentUser);
+      handled = true;
+    } else {
+      // No session to log out - go back to previous mode
+      oledMenuBack();
+      handled = true;
+    }
+  }
+  
+  // B button: Cancel logout - return false to let global handler call oledMenuBack()
+  if (INPUT_CHECK(newlyPressed, INPUT_BUTTON_B)) {
+    return false;
+  }
+  
+  return handled;
+}
+
+// Logout availability check - only available if user is logged in
+static bool isLogoutModeAvailable(String* outReason) {
+  bool isAuthed = isTransportAuthenticated(SOURCE_LOCAL_DISPLAY);
+  
+  if (!isAuthed) {
+    if (outReason) *outReason = "Not logged in";
+    return false;
+  }
+  
+  return true;
+}
+
+// ============================================================================
+// Mode Registration
+// ============================================================================
+
+// Login mode entry
+static const OledModeEntry kLoginModeEntry = {
+  OLED_LOGIN,
+  "Login",
+  "notify_system",
+  displayLoginMode,
+  isLoginModeAvailable,
+  handleLoginModeInput,
+  true,
+  1,
+  nullptr  // dynamic hints (depends on auth state)
+};
+
+// Logout mode entry
+static const OledModeEntry kLogoutModeEntry = {
+  OLED_LOGOUT,
+  "Logout",
+  "notify_system",
+  displayLogoutMode,
+  isLogoutModeAvailable,
+  handleLogoutModeInput,
+  true,
+  1,
+  "A:Confirm B:Cancel"
+};
+
+// Combined auth modes array
+// Columns: mode, name, iconName, displayFunc, availFunc, inputFunc, showInMenu, menuOrder, hints
+static const OledModeEntry kAuthModes[] = { kLoginModeEntry, kLogoutModeEntry };
+
+REGISTER_OLED_MODE_MODULE(kAuthModes, sizeof(kAuthModes) / sizeof(kAuthModes[0]), "Auth");
+
+// Force linker to include this file - called from OLED_Utils.cpp
+void oledAuthModeInit() {
+  // Static registrar already handles registration during global init
+  // This function exists solely to force the linker to include this translation unit
+}
+
+#endif // ENABLE_OLED_DISPLAY

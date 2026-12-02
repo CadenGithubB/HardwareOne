@@ -1,0 +1,35 @@
+# Partition table for 16MB-flash boards WITHOUT ESP-SR (no speech recognition)
+# Used by 16MB-flash boards (e.g. FeatherS3[D]) selected via HW_BOARD.
+# No "model" partition — the flash left after the app goes to LittleFS.
+#
+# Factory:  5716K (0x595000) — grown +768K (0xC0000) on 2026-06-24 to give the
+#                              app headroom (e.g. on-device PNG decode). This is
+#                              LARGER than the 4948K factory used by the 8MB and
+#                              ESP-SR layouts, so an app that consumes the extra
+#                              headroom will NOT fit those partition maps.
+# LittleFS: 10604K (0xA5B000) — ~10.4 MB. Reduced by 768K to fund the app growth;
+#                              the 768K is taken from user-facing on-device
+#                              storage. Because this partition's offset moves,
+#                              existing LittleFS contents are erased on reflash.
+# Total:    ~16384K
+# Flash-encryption prep (2026-07-30): nvs moved to 0xA000 and shrunk 24K->16K
+# to make room for BOTH a 4K nvs_key partition (XTS keys for NVS encryption,
+# mandatory in any CONFIG_SECURE_FLASH_ENC_ENABLED build) AND a partition
+# table at 0x9000 - the FE-enabled bootloader is ~33K, over the 32K ceiling a
+# 0x8000 table allows, so boards/feathers3_fe.defaults sets
+# CONFIG_PARTITION_TABLE_OFFSET=0x9000. Plain boards keep the table at 0x8000
+# and simply leave 0x8000-0xA000 slack; the same CSV serves both offsets.
+# littlefs (and model, where present) carry the `encrypted` flag - a
+# documented no-op without flash encryption. factory/littlefs offsets are
+# UNCHANGED; the nvs move reformats NVS once (saved WiFi creds re-enter).
+# 2026-08-16: factory grown +512K (0x80000) at littlefs's expense to restore
+#             app-partition headroom (was ~2% free). 512K not 500K: app partition
+#             offsets must stay 64K-aligned. littlefs OFFSET MOVES -> the data
+#             partition is REFORMATTED on the first flash after this change.
+#             NVS (0xA000) is untouched, so saved WiFi credentials survive.
+# Name,   Type, SubType, Offset,   Size,    Flags
+nvs,      data, nvs,     0xA000,   0x4000,
+nvs_key,  data, nvs_keys, 0xE000,  0x1000,  encrypted
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x615000,
+littlefs, data, littlefs, 0x625000, 0x9DB000, encrypted

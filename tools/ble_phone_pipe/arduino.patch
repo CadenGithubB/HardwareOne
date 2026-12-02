@@ -1,0 +1,178 @@
+--- a/libraries/BLE/src/BLEDevice.h
++++ b/libraries/BLE/src/BLEDevice.h
+@@ -294,6 +294,18 @@
+ 
+ #if defined(CONFIG_BLUEDROID_ENABLED)
+   static void setCustomGattcHandler(gattc_event_handler handler);
++  // Optional peer-scoped pre-dispatch hook. true means this event belongs wholly
++  // to the auxiliary owner (e.g. a numeric-comparison reply), so default handling
++  // must not issue a second reply. Install/remove only with that owner quiescent.
++  using GapInterceptor = bool (*)(esp_gap_ble_cb_event_t, esp_ble_gap_cb_param_t*);
++  static void setGapInterceptor(GapInterceptor handler);
++  using GattcInterceptor = bool (*)(esp_gattc_cb_event_t, esp_gatt_if_t, esp_ble_gattc_cb_param_t*);
++  static void setGattcInterceptor(GattcInterceptor handler);
++  // IDs remain reserved through late callbacks/quarantine; only confirmed
++  // retirement or terminal host teardown may release them.
++  static bool allocateAppId(uint16_t& id);
++  static void releaseAppId(uint16_t id);
++#define HARDWAREONE_BLE_PHONE_PIPE_API 2
+   static void setCustomGattsHandler(gatts_event_handler handler);
+ #endif
+ 
+--- a/libraries/BLE/src/BLEDevice.cpp
++++ b/libraries/BLE/src/BLEDevice.cpp
+@@ -986,6 +986,47 @@
+   }
+ }
+ 
++#if defined(CONFIG_BLUEDROID_ENABLED)
++namespace {
++// [hardwareone local patch 2026-10-22, memory audit BLE-03] GATTC app ids held
++// by clients the routing map may not list (registering, retiring, quarantined):
++// a 64-entry table in place of a 4 KB bitmap over the 15-bit id space. Bluedroid
++// registers at most 4 GATTC apps and the application keeps at most 3 retired
++// clients, so a full table means a leak, not a load; allocateAppId then refuses
++// (connect() reads that as ESP_ERR_NO_MEM). Written under the client registry
++// guard, as the map is.
++constexpr size_t kReservedAppIdSlots = 64;
++uint16_t sReservedAppIds[kReservedAppIdSlots];
++size_t sReservedAppIdCount = 0;
++bool appIdReserved(uint16_t id) {
++  for (size_t i = 0; i < sReservedAppIdCount; ++i) if (sReservedAppIds[i] == id) return true;
++  return false;
++}
++void unreserveAppId(uint16_t id) {
++  for (size_t i = 0; i < sReservedAppIdCount; ++i) {
++    if (sReservedAppIds[i] != id) continue;
++    sReservedAppIds[i] = sReservedAppIds[--sReservedAppIdCount];
++    return;
++  }
++}
++}
++bool BLEDevice::allocateAppId(uint16_t& id) {
++  BLEClientRegistryGuard guard;
++  if(sReservedAppIdCount==kReservedAppIdSlots)return false;
++  for(unsigned tried=0;tried<32768;++tried) {
++    const uint16_t candidate=m_appId++ & 0x7fff;
++    if(appIdReserved(candidate) || m_connectedClientsMap.count(candidate))continue;
++    sReservedAppIds[sReservedAppIdCount++]=candidate;id=candidate;return true;
++  }
++  return false;
++}
++void BLEDevice::releaseAppId(uint16_t id) {
++  if(id>0x7fff)return;
++  BLEClientRegistryGuard guard;
++  unreserveAppId(id);
++}
++#endif
++
+ void BLEDevice::addPeerDevice(void *peer, bool _client, uint16_t conn_id) {
+   log_i("add conn_id: %d, GATT role: %s", conn_id, _client ? "client" : "server");
+   conn_status_t status = {.peer_device = peer, .connected = true, .mtu = 23};
+@@ -1024,6 +1065,9 @@
+     if (_client) client = static_cast<BLEClient *>(it->second.peer_device);
+     m_connectedClientsMap.erase(it);
+   }
++#if defined(CONFIG_BLUEDROID_ENABLED)
++  if(_client && conn_id<=0x7fff)unreserveAppId(conn_id);
++#endif
+   if (client != nullptr) {
+     bool stillRouted = false;
+     for (const auto &entry : m_connectedClientsMap) {
+@@ -1203,6 +1247,9 @@
+         if (client != nullptr) routedClients.insert(client);
+       }
+       m_connectedClientsMap.clear();
++#if defined(CONFIG_BLUEDROID_ENABLED)
++      sReservedAppIdCount=0;
++#endif
+       for (BLEClient *client : routedClients) {
+         client->m_routingDrainEvt.give();
+       }
+@@ -1393,7 +1440,16 @@
+  * @param [in] gattc_if
+  * @param [in] param
+  */
++namespace {
++BLEDevice::GattcInterceptor sGattcInterceptor = nullptr;
++}
++void BLEDevice::setGattcInterceptor(GattcInterceptor handler) {
++  __atomic_store_n(&sGattcInterceptor, handler, __ATOMIC_RELEASE);
++}
++
+ void BLEDevice::gattClientEventHandler(esp_gattc_cb_event_t event, esp_gatt_if_t gattc_if, esp_ble_gattc_cb_param_t *param) {
++  auto interceptor = __atomic_load_n(&sGattcInterceptor, __ATOMIC_ACQUIRE);
++  if (interceptor && interceptor(event, gattc_if, param)) return;
+ 
+   log_d("gattClientEventHandler [esp_gatt_if: %d] ... %s", gattc_if, BLEUtils::gattClientEventTypeToString(event).c_str());
+   BLEUtils::dumpGattClientEvent(event, gattc_if, param);
+@@ -1454,7 +1510,17 @@
+ /**
+  * @brief Handle GAP events.
+  */
++namespace {
++BLEDevice::GapInterceptor sGapInterceptor = nullptr;
++}
++void BLEDevice::setGapInterceptor(GapInterceptor handler) {
++  __atomic_store_n(&sGapInterceptor, handler, __ATOMIC_RELEASE);
++}
++
+ void BLEDevice::gapEventHandler(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param) {
++
++  auto interceptor = __atomic_load_n(&sGapInterceptor, __ATOMIC_ACQUIRE);
++  if (interceptor && interceptor(event, param)) return;
+ 
+   BLEUtils::dumpGapEvent(event, param);
+ 
+--- a/libraries/BLE/src/BLEClient.cpp
++++ b/libraries/BLE/src/BLEClient.cpp
+@@ -604,7 +604,11 @@
+ 
+   // We need the connection handle that we get from registering the application.  We register the app
+   // and then block on its completion.  When the event has arrived, we will have the handle.
+-  m_appId = BLEDevice::m_appId++;
++  if (!BLEDevice::allocateAppId(m_appId)) {
++    setConnectOutcomeStage(BLEClientConnectStage::APP_REGISTER_API, ESP_ERR_NO_MEM);
++    finishConnectOutcome(false);
++    return false;
++  }
+   BLEDevice::addPeerDevice(this, true, m_appId);
+   m_semaphoreRegEvt.take("connect");
+ 
+@@ -791,11 +795,15 @@
+     // - esp_bd_addr_t     remote_bda
+     case ESP_GATTC_DISCONNECT_EVT:
+     {
+-      if (evtParam->disconnect.conn_id != getConnId()) {
+-        break;
++      if (evtParam->disconnect.conn_id != getConnId() ||
++          memcmp(evtParam->disconnect.remote_bda, m_peerAddress.getNative(), ESP_BD_ADDR_LEN) != 0) {
++        return; // Foreign DISCONNECT must never reach service/characteristic waits.
+       }
+       // If we receive a disconnect event, set the class flag that indicates that we are
+       // no longer connected.
++      // [hardwareone local patch 2026-11-04] Attribute the matched link loss
++      // before the application callback persists it. Foreign events returned above.
++      m_lastDisconnectReason = evtParam->disconnect.reason;
+       bool m_wasConnected = m_isConnected;
+       m_isConnected = false;
+       requestGattcUnregister();
+--- a/libraries/BLE/src/BLEClient.h
++++ b/libraries/BLE/src/BLEClient.h
+@@ -162,6 +162,8 @@
+   void setValue(BLEUUID serviceUUID, BLEUUID characteristicUUID, String value);
+   String toString();
+   uint16_t getConnId();
++  // Raw reason from this client's last matched Bluedroid DISCONNECT, before callbacks.
++  uint16_t getLastDisconnectReason() const { return m_lastDisconnectReason; }
+   esp_gatt_if_t getGattcIf();
+   uint16_t getMTU();
+   bool setMTU(uint16_t mtu);
+@@ -200,6 +202,7 @@
+   uint16_t m_conn_id;
+   bool m_haveServices = false;
+   bool m_isConnected = false;
++  volatile uint16_t m_lastDisconnectReason = 0;
+   BLEClientCallbacks *m_pClientCallbacks;
+   FreeRTOS::Semaphore m_semaphoreRegEvt = FreeRTOS::Semaphore("RegEvt");
+   FreeRTOS::Semaphore m_semaphoreOpenEvt = FreeRTOS::Semaphore("OpenEvt");

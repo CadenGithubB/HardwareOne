@@ -1,0 +1,50 @@
+# Board overrides — Unexpected Maker FeatherS3 / FeatherS3[D]
+#
+# This file is layered on top of sdkconfig.defaults + sdkconfig.defaults.esp32s3
+# by the HW_BOARD selection logic in CMakeLists.txt. It contains ONLY the
+# settings that distinguish this board from other ESP32-S3 boards.
+#
+# Activated by: HW_BOARD=feathers3
+#
+# Arduino-ESP32 does not (yet) ship a separate variant for the Series[D] —
+# `um_feathers3` is electrically correct for both the original FeatherS3 and
+# the [D]. The FeatherS3[D] additions (second I2C bus, software RF switch,
+# fuel gauge replacing VBAT ADC) are handled in System_BuildConfig.h.
+
+# HW_TARGET: esp32s3
+
+# Arduino variant — picks the BSP pins_arduino.h and the ARDUINO_<NAME>_DEV
+# macro that System_BuildConfig.h's #elif chain matches on for pin mapping.
+CONFIG_ARDUINO_VARIANT="um_feathers3"
+
+# PSRAM mode — FeatherS3 uses Quad PSRAM (the XIAO uses Octal).
+# Wrong mode boots fine but reports 0 KB PSRAM (silent failure — LLM,
+# big web responses, ESP-NOW buffers will OOM at runtime).
+CONFIG_SPIRAM_MODE_QUAD=y
+
+# Flash size — stock UM FeatherS3 ships with 16 MB QSPI flash. The partition
+# picker in CMakeLists.txt sees this flag and selects partitions_*_16mb.csv,
+# which gives LittleFS ~11.3 MB. (For an 8 MB unit, switch to
+# CONFIG_ESPTOOLPY_FLASHSIZE_8MB → partitions_*_8mb.csv → ~3.1 MB LittleFS.)
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+
+# Guard: this board must NEVER build with flash encryption. Only the dedicated
+# feathers3_fe board enables it. The explicit =n makes the HW_BOARD
+# auto-recovery in CMakeLists.txt strip a stale =y left in sdkconfig by a
+# previous feathers3_fe build (a stale =y would silently produce a bootloader
+# that permanently encrypts whatever board it boots on).
+CONFIG_SECURE_FLASH_ENC_ENABLED=n
+
+# Second half of the same guard, and NOT redundant: NVS_ENCRYPTION depends on
+# "SECURE_FLASH_ENC_ENABLED || SOC_HMAC_SUPPORTED", and the S3 has HMAC — so a
+# stale =y from a feathers3_fe build survives turning flash encryption off.
+# Its key-protection choice would then re-resolve from the flash-encryption
+# scheme (which does depend on FE) to the only remaining option, the HMAC
+# peripheral, and the first nvs_flash_init() would BURN an eFuse key block on
+# this board. Pin it off explicitly.
+CONFIG_NVS_ENCRYPTION=n
+
+# Keep the standard table offset (feathers3_fe moves it to 0x9000; the shared
+# CSVs start nvs at 0xA000 so both offsets work).
+CONFIG_PARTITION_TABLE_OFFSET=0x8000

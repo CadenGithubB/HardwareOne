@@ -1,0 +1,56 @@
+## IDF Component Manager dependency file
+## See: https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-guides/tools/idf-component-manager.html
+
+dependencies:
+  # Shared JPEG software decoder, including fallback on accelerated targets.
+  espressif/esp_jpeg:
+    version: "^1.3.1"
+  # ESP32-Camera driver for XIAO ESP32S3 Sense camera support
+  espressif/esp32-camera:
+    version: "^2.0.0"
+    rules:
+      - if: "idf_version >=5.0"
+  # libsodium — Ed25519/X25519/AEAD/PBKDF2 for ESP-NOW V4 Phase 3 crypto.
+  # Espressif's port; provides full NaCl/libsodium API. Foundation for the
+  # per-peer forward-secret session keys landed across Phase 3 sub-phases.
+  espressif/libsodium:
+    version: "^1.0.20"
+    rules:
+      - if: "idf_version >=5.0"
+  # TensorFlow Lite Micro for runtime ML model loading
+  espressif/esp-tflite-micro:
+    version: "^1.3.0"
+    rules:
+      - if: "idf_version >=5.0"
+  # The onboard LLM kernels use DSP directly; ESP-SR 2.x no longer brings
+  # it transitively on P4/S3. Keep the existing consumer dependency explicit.
+  espressif/esp-dsp:
+    version: "==1.8.0"
+  # Local P4 transcription has a direct, pinned ESP-DL runtime dependency:
+  # 3.3.12 with tools/p4/patches/esp-dl-3.3.12-hw1.patch, staged by
+  # tools/p4/prepare_sdk.sh. override_path makes every edge to espressif/esp-dl
+  # (ESP-SR's too) use that copy; the top-level CMakeLists.txt checks it exists.
+  espressif/esp-dl:
+    version: "==3.3.12"
+    override_path: "../../.sdk-overrides/esp32p4/espressif__esp-dl"
+    rules:
+      - if: "target in [esp32p4]"
+  # Match Arduino's pinned Hosted version, with the shared TX DMA-stride fix.
+  # override_path also redirects Arduino's dependency to this verified copy.
+  espressif/esp_hosted:
+    version: "==2.12.13"
+    override_path: "../../.sdk-overrides/esp32p4/espressif__esp_hosted"
+    rules:
+      - if: "target in [esp32p4]"
+  # ESP-SR for speech recognition (wake word + commands)
+  espressif/esp-sr:
+    version: "==2.5.5"
+    rules:
+      - if: "idf_version >=5.0"
+        optional: true
+
+  # P4 CSI/ISP camera backend; no dependency added to native ESP32/S3 builds.
+  espressif/esp_video:
+    version: "==2.2.0"
+    rules:
+      - if: "target in [esp32p4]"
