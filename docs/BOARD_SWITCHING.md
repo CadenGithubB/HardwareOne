@@ -122,6 +122,86 @@ message pointing at `tools/build_board.sh`. The board files, `HW_BOARD` rules an
 below are reference for what `tools/build_board.sh` selects; every command in
 them goes through the wrapper.
 
+## Encrypted builds (opt-in; the first boot burns eFuses)
+
+Every board builds with flash and NVS encryption off unless you ask for it,
+and every such configure prints a CMake warning saying so: anyone holding the
+board can read its stored credentials (Wi-Fi passphrases, account passwords,
+keys) out of the flash. On the ESP32-S3 boards you can build an encrypted image
+instead with `--encrypted`. The classic ESP32 boards accept it too, with a tighter
+bootloader (see Limits). Encrypted images have been built for both, but not yet run
+on a board.
+
+```bash
+tools/build_board.sh xiao_s3 --encrypted                          # → build-xiao_s3-encrypted/
+tools/build_board.sh qtpy_esp32 --config qtpy-oled --encrypted    # → build-config-qtpy-oled-encrypted/
+```
+
+> **The first boot of an encrypted image on a chip that was never encrypted
+> burns eFuses and encrypts the flash in place. You cannot undo this.** The chip
+> stays a flash-encryption chip for good, and JTAG is burned off on that boot.
+> Flash an encrypted image only onto a board you mean to encrypt. The wrapper
+> prints this warning in full the first time it uses an encrypted build
+> directory, and CMake repeats it on every configure.
+
+What it turns on (`config/sdkconfig.security_fe.defaults`, the same settings as
+the `feathers3_fe` board):
+
+- Flash encryption in Development mode with a key the chip makes on its first
+  boot (XTS-AES-128 on the ESP32-S3). The filesystem and the NVS key partition
+  are marked `encrypted` in every partition table already.
+- NVS encryption, with its keys in that encrypted NVS key partition.
+- The partition table moves from 0x8000 to 0x9000, because the encrypting
+  bootloader no longer fits below 0x8000. On the classic ESP32 the bootloader
+  also logs only warnings and errors to save space.
+- Secure boot stays off.
+
+What it protects, and what it does not:
+
+- A read-out of the flash (over USB, or of a chip taken off the board) gives
+  ciphertext, not your credentials.
+- It does **not** protect a lost or stolen board. Development mode keeps USB
+  flashing open so you can update the board, which also lets someone holding it
+  flash their own code and read the decrypted data. See
+  [SECURITY.md](../SECURITY.md).
+
+Flashing an encrypted board:
+
+1. The first time, start from an erased board:
+   `tools/build_board.sh <board> --encrypted -p PORT erase-flash`.
+2. `tools/build_board.sh <board> --encrypted -p PORT flash monitor` writes plain
+   images. On its first boot the board encrypts them in place, which can take up
+   to a minute. Do not unplug it during that boot.
+3. From then on use `encrypted-flash` (everything) or `encrypted-app-flash`
+   (the app only), and `encrypted-littlefs-flash` for a blank filesystem; the
+   plain `littlefs-flash` is refused. A plain `flash` writes images the board
+   cannot read: it does not boot until you run `encrypted-flash`.
+
+Limits:
+
+- Ordinary board builds only. Recovery-OTA layouts (`HW_OTA_LAYOUT=1`) and
+  deployments are refused: their recovery updater, pair audit and release
+  contracts would all need encrypted versions too. The one encrypted OTA board
+  is `feathers3_fe`, which is already encrypted, so `--encrypted` is refused there.
+- Classic ESP32 (`qtpy_esp32`, `feather_esp32_v2`): the bootloader starts at
+  0x1000, so only 32 KB fit below the 0x9000 table. The encrypting bootloader
+  fits only with error-level bootloader logs (31 KB, measured 2026-12-15; at
+  warning level it was 288 bytes over), so the first-boot encryption progress is
+  not printed. If a later change makes it too big, the build stops at ESP-IDF's
+  bootloader size check before anything is flashed.
+- The ESP32-P4 boards are refused. ESP-IDF supports flash encryption on the P4,
+  but its bootloader starts at 0x2000, leaving 28 KB below a 0x9000 table, and
+  the encrypting bootloader is expected to need more than that (not tried).
+- An encrypted build always uses its own directory (`-encrypted`), and CMake
+  refuses to build a plain image there or an encrypted one anywhere else, since
+  sdkconfig values stick in a build directory. Flash encryption turned on
+  anywhere else (menuconfig, `-D`) never reaches a plain build: on the ESP32-S3
+  boards, whose board file sets it off, the next configure puts the board's
+  setting back; on the classic ESP32 boards configure stops with an error.
+  `feathers3_fe` is the exception.
+- `--wdt-soak` combines with it (`build-<board>-encrypted-wdt-soak/`).
+  Configuration names ending in `-encrypted` are reserved.
+
 ## Supported Boards
 
 | Board | Chip | Arduino Variant | Notes |
@@ -404,6 +484,9 @@ order — later files override earlier. The chain is: `sdkconfig.defaults` →
 `sdkconfig.defaults.<target>` → `boards/<HW_BOARD>.defaults` (layered by the
 `HW_BOARD` hook in `CMakeLists.txt` on every target that has a board file),
 then the partition selection and the optional SDK policy in `config/sdkconfig.features.defaults`.
+An `--encrypted` build then adds `config/sdkconfig.security_fe.defaults` (and
+`sdkconfig.security_fe.defaults.esp32` on the classic ESP32), and a `--wdt-soak`
+build adds `config/sdkconfig.wdt_soak.defaults` last.
 
 ---
 
@@ -442,6 +525,9 @@ tools/build_board.sh feathers3 -p /dev/cu.usbmodem* flash monitor
 tools/build_board.sh xiao_s3 -p /dev/cu.usbmodem* flash monitor
 tools/build_board.sh qtpy_esp32 -p /dev/cu.usbserial* flash monitor   # ESP32
 tools/build_board.sh p4x_eye                           # run tools/p4/prepare_sdk.sh once first
+
+# Opt-in flash + NVS encryption (S3 and classic ESP32; first boot burns eFuses)
+tools/build_board.sh xiao_s3 --encrypted -p /dev/cu.usbmodem* flash monitor
 
 # One-off SDK changes for one board
 tools/build_board.sh xiao_s3 menuconfig

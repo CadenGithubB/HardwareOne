@@ -218,7 +218,7 @@ void sttRawCaptureSessionBegin(uint8_t audioSource, uint32_t sampleRate) {
   }
   if (!file) {
     free(memory);
-    setResult("not recorded: could not create a file in /sd/STT Raw");
+    setResult("not recorded: could not create a file in /sd/stt_raw");
     return;
   }
   gRaw.memory = memory;

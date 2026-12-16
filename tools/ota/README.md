@@ -126,9 +126,12 @@ Serial enumeration needs `pyserial`. The ESP-IDF Python environment normally
 provides it. The tool does not install dependencies automatically.
 
 The Android recovery transport sends authentication inside raw HTTP on stdin to
-the selected `adb` process; it does not put the recovery credential in process
-arguments. No current CLI command prompts for or uses that credential because
-the destructive executor has not been implemented.
+the selected `adb` process; it does not put the recovery HTTP password in
+process arguments. It needs only that password (the updater's `setpin`, or the
+second value of `otapin`); joining the `HW1-Recovery-XXXX` network with its
+separate Wi-Fi password is the phone's job. No current CLI command prompts for
+or uses the HTTP password because the destructive executor has not been
+implemented.
 
 ## Initialize and resume a dry run
 

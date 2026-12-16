@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # build_board.sh — per-board isolated builds.
 #
-#   tools/build_board.sh <board> [--config <name>] [--wdt-soak] [idf.py action/args...]
+#   tools/build_board.sh <board> [--config <name>] [--wdt-soak] [--encrypted] [idf.py action/args...]
 #
 #   tools/build_board.sh feathers3                 # build FeatherS3[D] in build-feathers3/
 #   tools/build_board.sh qtpy_esp32 build          # classic-ESP32 board, own toolchain cache
@@ -13,6 +13,13 @@
 # task watchdog panics on a trip and the main loop is subscribed to it. It
 # always builds in its own directory (suffix -wdt-soak) because sdkconfig
 # values stick; ordinary builds and their directories are never touched.
+#
+# --encrypted (ARTEX #35, opt-in only) layers config/sdkconfig.security_fe.defaults:
+# Development-mode flash encryption + NVS encryption, secure boot off, table
+# at 0x9000. ESP32-S3 and classic ESP32 boards (classic ESP32 bootloader at
+# error-level logs: 31 KB of the 32 KB below 0x9000), ordinary layout only. It builds
+# in its own directory (suffix -encrypted, before any -wdt-soak). THE FIRST
+# BOOT OF THAT IMAGE BURNS EFUSES IRREVERSIBLY; see docs/BOARD_SWITCHING.md.
 #
 # Each board gets its own build directory (build-<board>/) AND its own sdkconfig
 # (build-<board>/sdkconfig), so switching boards never needs `idf.py fullclean`
@@ -42,7 +49,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $(basename "$0") <board> [--config <name>] [--wdt-soak] [idf.py args...]" >&2
+  echo "usage: $(basename "$0") <board> [--config <name>] [--wdt-soak] [--encrypted] [idf.py args...]" >&2
   echo "boards:" >&2
   for f in "$REPO"/boards/*.defaults; do
     b="$(basename "$f" .defaults)"
@@ -60,6 +67,7 @@ shift || true
 
 CONFIG_NAME=""
 WDT_SOAK=0
+ENCRYPTED=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --config)
@@ -68,6 +76,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --wdt-soak)
       WDT_SOAK=1
+      shift
+      ;;
+    --encrypted)
+      ENCRYPTED=1
       shift
       ;;
     *)
@@ -81,8 +93,21 @@ if [[ "$CONFIG_NAME" == *-wdt-soak ]]; then
   echo "error: configuration names ending in -wdt-soak are reserved; use --wdt-soak" >&2
   exit 1
 fi
-# build_config.py names the saved configuration's directory from this.
+if [[ "$CONFIG_NAME" == *-encrypted ]]; then
+  echo "error: configuration names ending in -encrypted are reserved; use --encrypted" >&2
+  exit 1
+fi
+# build_config.py names the saved configuration's directory from these.
 export HW1_WDT_SOAK="$WDT_SOAK"
+export HW1_ENCRYPTED="$ENCRYPTED"
+SOAK_SUFFIX=""
+if [[ "$WDT_SOAK" == 1 ]]; then
+  SOAK_SUFFIX="-wdt-soak"
+fi
+ENC_SUFFIX=""
+if [[ "$ENCRYPTED" == 1 ]]; then
+  ENC_SUFFIX="-encrypted"
+fi
 if [[ -n "$CONFIG_NAME" ]]; then
   for action in "$@"; do
     case "$action" in
@@ -114,6 +139,24 @@ if [[ -z "$TARGET" ]]; then
   exit 1
 fi
 
+if [[ "$ENCRYPTED" == 1 ]]; then
+  # CMake (cmake/HW1Encrypted.cmake) refuses these too; checked here so the
+  # warning below is never printed for a build that cannot happen.
+  if [[ "$TARGET" != esp32s3 && "$TARGET" != esp32 ]]; then
+    echo "error: --encrypted supports ESP32-S3 and classic ESP32 boards only ($BOARD is $TARGET)" >&2
+    exit 1
+  fi
+  if [[ "$BOARD" == feathers3_fe ]]; then
+    echo "error: feathers3_fe is already the flash-encrypted FeatherS3 build; drop --encrypted" >&2
+    exit 1
+  fi
+  ota_layout="$(printf '%s' "${HW_OTA_LAYOUT:-}" | tr '[:upper:]' '[:lower:]')"
+  if [[ -n "${HW_DEPLOYMENT:-}" || "$ota_layout" =~ ^(1|on|true|yes)$ ]]; then
+    echo "error: --encrypted is for ordinary board builds; unset HW_DEPLOYMENT / HW_OTA_LAYOUT" >&2
+    exit 1
+  fi
+fi
+
 # One target at a time per checkout (see the header). A serial monitor alone
 # compiles nothing, and in a configured build directory it does not configure
 # either, so it may run next to any build. idf.py monitor does configure (and
@@ -136,7 +179,7 @@ if [[ $# -gt 0 ]]; then
     fi
   done
   [[ $saw_monitor -eq 1 ]] || monitor_only=0
-  [[ -z "$CONFIG_NAME" && -f "$REPO/build-$BOARD/project_description.json" ]] || monitor_only=0
+  [[ -z "$CONFIG_NAME" && -f "$REPO/build-$BOARD$ENC_SUFFIX$SOAK_SUFFIX/project_description.json" ]] || monitor_only=0
 fi
 if [[ $monitor_only -eq 0 ]]; then
   . "$REPO/tools/checkout_build_lock.sh"
@@ -168,17 +211,43 @@ if ! bash "$REPO/tools/arduino-local-patches/verify_patches.sh" >/dev/null; then
   exit 1
 fi
 
-SOAK_SUFFIX=""
-SOAK_ARGS=()
+MODE_ARGS=()
 if [[ "$WDT_SOAK" == 1 ]]; then
-  SOAK_SUFFIX="-wdt-soak"
-  SOAK_ARGS=(-DHW1_WDT_SOAK=ON)
+  MODE_ARGS+=(-DHW1_WDT_SOAK=ON)
 fi
-BUILD_DIR="$REPO/build-$BOARD$SOAK_SUFFIX"
+if [[ "$ENCRYPTED" == 1 ]]; then
+  MODE_ARGS+=(-DHW1_ENCRYPTED=ON)
+fi
+BUILD_DIR="$REPO/build-$BOARD$ENC_SUFFIX$SOAK_SUFFIX"
+if [[ -n "$CONFIG_NAME" ]]; then
+  BUILD_DIR="$REPO/build-config-$CONFIG_NAME$ENC_SUFFIX$SOAK_SUFFIX"
+fi
+
+# Loud once per encrypted build directory (a marker inside it), one line after.
+if [[ "$ENCRYPTED" == 1 ]]; then
+  if [[ ! -f "$BUILD_DIR/hw1-encrypted-warned" ]]; then
+    {
+      echo "##########################################################################"
+      echo "#  ENCRYPTED BUILD: flash encryption + NVS encryption (Development mode)"
+      echo "#"
+      echo "#  The FIRST BOOT of this image on a never-encrypted chip BURNS EFUSES and"
+      echo "#  encrypts the flash in place. This is IRREVERSIBLE: the chip stays a"
+      echo "#  flash-encryption chip and its JTAG is burned off. Only flash it onto a"
+      echo "#  board you mean to encrypt. After that first boot, reflash only with"
+      echo "#  encrypted-flash / encrypted-app-flash (a plain flash will not boot)."
+      echo "#  Build directory: $BUILD_DIR"
+      echo "##########################################################################"
+    } >&2
+    mkdir -p "$BUILD_DIR"
+    : > "$BUILD_DIR/hw1-encrypted-warned"
+  else
+    echo "note: encrypted build ($BUILD_DIR): first boot burns eFuses irreversibly" >&2
+  fi
+fi
+
 FEATURE_FILE=""
 SDK_FEATURE_FILE=""
 if [[ -n "$CONFIG_NAME" ]]; then
-  BUILD_DIR="$REPO/build-config-$CONFIG_NAME$SOAK_SUFFIX"
   FEATURE_FILE="$BUILD_DIR/features.h"
   SDK_FEATURE_FILE="$BUILD_DIR/sdkconfig.features"
   # Resolve with the real SDK and compiler before spending time compiling (or
@@ -186,14 +255,14 @@ if [[ -n "$CONFIG_NAME" ]]; then
   env IDF_TARGET="$TARGET" HW_BOARD="$BOARD" \
     idf.py -C "$REPO" -B "$BUILD_DIR" -DSDKCONFIG="$BUILD_DIR/sdkconfig" \
     -DHW1_FEATURE_CONFIG_FILE="$FEATURE_FILE" \
-    -DHW1_SDK_CONFIG_FILE="$SDK_FEATURE_FILE" ${SOAK_ARGS[@]+"${SOAK_ARGS[@]}"} reconfigure
+    -DHW1_SDK_CONFIG_FILE="$SDK_FEATURE_FILE" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} reconfigure
   python3 "$REPO/tools/build_config.py" check "$CONFIG_NAME"
 fi
 
 env IDF_TARGET="$TARGET" HW_BOARD="$BOARD" \
   idf.py -C "$REPO" -B "$BUILD_DIR" -DSDKCONFIG="$BUILD_DIR/sdkconfig" \
   -DHW1_FEATURE_CONFIG_FILE="$FEATURE_FILE" \
-  -DHW1_SDK_CONFIG_FILE="$SDK_FEATURE_FILE" ${SOAK_ARGS[@]+"${SOAK_ARGS[@]}"} "${@:-build}"
+  -DHW1_SDK_CONFIG_FILE="$SDK_FEATURE_FILE" ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} "${@:-build}"
 status=$?
 
 # Refresh the build manifest while the tree state still matches this build --

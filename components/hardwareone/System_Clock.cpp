@@ -580,7 +580,12 @@ void clockStepped(SyncSource src, time_t before) {
     pend |= kPendSteplog | kPendAnchor | kPendResolve;
   }
   // Mesh time is not written into the RTC chip (sourceWritesRtc says why).
-  if (sourceWritesRtc(src) && nowValid) pend |= kPendRtcWriteback;
+  // An NTP step is written only when it agrees with the clock already running,
+  // so one forged reply never becomes the boot clock; lwIP's hourly re-sync
+  // supplies the agreeing reply.
+  const bool rtcCorroborated =
+      src != SYNC_NTP || (beforeValid && delta >= -120 && delta <= 120);
+  if (sourceWritesRtc(src) && nowValid && rtcCorroborated) pend |= kPendRtcWriteback;
 
   // Labels and pend bits publish TOGETHER, unconditionally: the drain
   // snapshots them under the same mux, so a step that lands mid-drain can
@@ -633,6 +638,10 @@ static void drainDuties() {
     resolvePendingUserCreationTimes();
     quickNoteClockSet();  // notes saved as "boot" this boot get their real time
   }
+  // A wrong future clock (now corrected, or saved before a restart) left next
+  // runs ahead; pull them back. On any big step, not only a backward one:
+  // delta is the last step's alone, and the clamp only lowers.
+  if (pend & (kPendMarker | kPendSteplog)) automationClockClamp();
 
 #if ENABLE_RTC_SENSOR
   if (pend & kPendRtcWriteback) {

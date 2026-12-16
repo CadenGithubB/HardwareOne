@@ -1948,8 +1948,8 @@ struct PathRule {
   uint8_t     systemPerms;   // Bitmask granted to internal trusted code
   bool        exactMatch;    // true = match path exactly, false = prefix match
   bool        exemptSensitiveExt; // true = hasSensitiveExtension() does not block this path
-                                  // Use for directories that intentionally hold .bin/.key/etc.
-                                  // (e.g. /system/llm/ holds model files, /system/certs/ holds TLS)
+                                  // Use for directories that intentionally hold .bin/etc.
+                                  // (e.g. /system/llm/ holds model files)
 };
 
 // Columns: path, userPerms, adminPerms, systemPerms, exactMatch
@@ -1960,18 +1960,16 @@ struct PathRule {
 //   Old `{perms=X, adminOnly=true}`  →  user=0, admin=X, system=PERM_ALL
 //   Old `{perms=X, adminOnly=false}` →  user=X, admin=X, system=PERM_ALL
 //   Old `{perms=0,  adminOnly=true}` →  user=0, admin=PERM_READ, system=PERM_ALL
-//                                       (NEW: admin can now read user_settings,
-//                                        which fixes the original bug that
-//                                        triggered this whole refactor.)
 static const PathRule kPathRules[] = {
   // Columns: path, userPerms, adminPerms, systemPerms, exactMatch, exemptSensitiveExt
 
   // ---- Sensitive credentials ----
-  // Per-user settings: admin can READ them (the lens-Files admin-view bug fix);
-  // system has full access (loadUserSettings/saveUserSettings); user gets nothing.
-  {HW1_USER_SETTINGS_DIR,               0,         PERM_READ,                                          PERM_ALL,  false, false},
-  // pending_users.json: same — admin reads, system writes, user nothing.
-  {HW1_PENDING_USERS_JSON_PATH,         0,         PERM_READ,                                          PERM_ALL,  true,  false},
+  // Per-user settings and pending account requests hold password hashes:
+  // super admin and system only (an admin below super could crack a super
+  // admin's). Readers use systemAuth. Pending is a prefix row so its
+  // .corrupt-N / .partial-N copies are covered too.
+  {HW1_USER_SETTINGS_DIR,               0,         0,                                                  PERM_ALL,  false, false},
+  {HW1_PENDING_USERS_JSON_PATH,         0,         0,                                                  PERM_ALL,  false, false},
 
   // ---- Immutable config files: read-only for admin, full for system ----
   {HW1_SETTINGS_JSON_PATH,              0,         PERM_READ,                                          PERM_ALL,  true,  false},
@@ -1979,9 +1977,11 @@ static const PathRule kPathRules[] = {
   {HW1_AUTOMATIONS_JSON_PATH,           0,         PERM_READ,                                          PERM_ALL,  true,  false},
   {HW1_ESPNOW_DEVICES_JSON_PATH,        0,         PERM_READ,                                          PERM_ALL,  true,  false},
 
-  // ---- TLS certificates: admin can read/delete/import; system full ----
-  // exemptSensitiveExt: .pem/.crt/.key files live here by design.
-  {"/system/certs/",                    0,         PERM_READ | PERM_DELETE | PERM_IMPORT,              PERM_ALL,  false, true},
+  // ---- TLS certificates: admin can list/delete/import; system full ----
+  // Not exempt from the sensitive-extension block: an admin below super must
+  // not read the HTTPS private key (or any .key/.pem/.crt) here. Readers use
+  // systemAuth(Scopes::CERTS); certinfo shows the certificate.
+  {"/system/certs/",                    0,         PERM_READ | PERM_DELETE | PERM_IMPORT,              PERM_ALL,  false, false},
 
   // ---- On-device LLM model files: admin can upload/read/delete .bin models ----
   // exemptSensitiveExt: .bin model files live here by design — this is NOT firmware.
@@ -2049,6 +2049,12 @@ static const PathRule kPathRules[] = {
   // system writes, creates or renames, so no account can replace the log the
   // admin battery page renders.
   {"/battery.csv",                      PERM_READ, PERM_READ | PERM_DELETE,                            PERM_ALL,  false, false},
+
+  // ---- Raw STT captures (`sttraw`, admin bench tool): they hold every
+  // account's continuous-STT audio, so admins read and delete; only the
+  // system writes.
+  {"/sd/stt_raw",                       0,         PERM_READ | PERM_DELETE,                            PERM_ALL,  true,  false},
+  {"/sd/stt_raw/",                      0,         PERM_READ | PERM_DELETE,                            PERM_ALL,  false, false},
 
   // ---- Default: user data (maps, photos, recordings, etc.) ----
   // Accounts below admin read, create and upload new files, and never delete,
@@ -2275,6 +2281,15 @@ static inline bool isUnrestrictedRole(FsRole r) {
   return r == FsRole::SYSTEM || r == FsRole::SUPER;
 }
 
+// The sensitive-extension guard strips READ/WRITE below super. Below admin it
+// also strips CREATE/IMPORT, so a user cannot plant a .pem/.key/.bin (or a
+// rename/move target with such a name) anywhere; admins keep those rights.
+static inline uint8_t sensitiveExtensionPerms(FsRole r) {
+  if (isUnrestrictedRole(r)) return 0;
+  if (r == FsRole::ADMIN) return PERM_READ | PERM_WRITE;
+  return PERM_READ | PERM_WRITE | PERM_CREATE | PERM_IMPORT;
+}
+
 static FsRole resolveRole(const AuthContext& ctx) {
   if (ctx.user.length() == 0) return FsRole::ANON;
   if (isSystemIdentity(ctx)) return FsRole::SYSTEM;
@@ -2418,7 +2433,7 @@ static uint8_t permissionsForResolvedRole(const String& normalizedPath,
   uint8_t granted = permsForRole(rule, role) & transcriptPermissionMask(normalizedPath, accountId, role);
   if (!isUnrestrictedRole(role)) {
     if (!rule.exemptSensitiveExt && hasSensitiveExtension(normalizedPath)) {
-      granted &= ~(PERM_READ | PERM_WRITE);
+      granted &= ~sensitiveExtensionPerms(role);
     }
     if (isImageFile(normalizedPath)) granted &= ~PERM_WRITE;
   }
@@ -2506,12 +2521,14 @@ static bool checkPerm(const String& path, const AuthContext& ctx,
   // own subtree, regardless of role. Empty scope (the default) is unconfined,
   // so this is a no-op for every existing context.
   if (!pathWithinScope(path, ctx.scope)) return false;
-  // Directories marked exemptSensitiveExt (e.g. /system/llm/, /system/certs/)
-  // intentionally hold files with otherwise-blocked extensions (.bin, .pem, etc.)
+  // Directories marked exemptSensitiveExt (e.g. /system/llm/)
+  // intentionally hold files with otherwise-blocked extensions (.bin, etc.)
   // and must not be caught by the blanket sensitive-extension guard. The role
   // is asked before the filename tests: system and super ignore their answers.
   const PathRule& rule = lookupRule(path);
-  bool sensitiveBlocked = sensitiveExtensionApplies && !rule.exemptSensitiveExt
+  const bool sensitiveApplies = sensitiveExtensionApplies ||
+                                (needed & sensitiveExtensionPerms(role) & (PERM_CREATE | PERM_IMPORT)) != 0;
+  bool sensitiveBlocked = sensitiveApplies && !rule.exemptSensitiveExt
                           && !isUnrestrictedRole(role) && hasSensitiveExtension(path);
   if (sensitiveBlocked) return false;
   if (imageEditApplies && !isUnrestrictedRole(role) && isImageFile(path)) return false;
@@ -2581,7 +2598,7 @@ void logFsAccessDeny(const String& path, const AuthContext& ctx,
   }
   // Re-check the special-case denials so the log line names the actual reason.
   const PathRule& rule = lookupRule(path);
-  bool sensitiveApplies = (needed & (PERM_READ | PERM_WRITE)) != 0;
+  bool sensitiveApplies = (needed & sensitiveExtensionPerms(role)) != 0;
   bool imageEditApplies = (needed == PERM_WRITE);
   if (sensitiveApplies && !rule.exemptSensitiveExt && !isUnrestrictedRole(role) && hasSensitiveExtension(path)) {
     PERM_DENYF("[PERM] DENY %s '%s' role=%s reason=sensitive-extension",

@@ -396,12 +396,14 @@ esp_err_t handleRemoteSensors(httpd_req_t* req) {
         }
         dbg[cpy] = '\0';
         DEBUG_HTTPF("/api/sensors/remote data device=%s sensor=%s type=%d json_len=%u json_snip=%.120s",
-                    deviceMac, sensorType, (int)type, (unsigned)jsonData.length(), dbg);
+                    LogSafeText(deviceMac).c_str(), sensorType, (int)type,
+                    (unsigned)jsonData.length(), dbg);
         
         sendJsonResponse(req, jsonData.c_str(), jsonData.length());
         return ESP_OK;
       } else {
-        DEBUG_HTTPF("/api/sensors/remote bad_mac device=%s sensor=%s", deviceMac, sensorType);
+        DEBUG_HTTPF("/api/sensors/remote bad_mac device=%s sensor=%s",
+                    LogSafeText(deviceMac).c_str(), sensorType);
       }
     }
   }

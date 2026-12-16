@@ -156,6 +156,7 @@ constexpr uint32_t ESPNOW_TX_STACK_WORDS = 5120;     // 5 KB (was annotated ~20K
                                                      // leaves ~2392 words (~9.6KB, 1.88x) over peak.
                                                      // [ESPNOW_TX] HWM still logs every 10s.
 constexpr uint32_t MIC_RECORD_STACK_WORDS = 4096;     // 4 KB (was ~16KB) — microphone recording
+constexpr uint32_t MIC_REPAIR_STACK_BYTES = 8192;     // boot repair of an interrupted recording (file copy)
 constexpr uint32_t MIC_VIZ_STACK_WORDS = 4096;     // 4 KB (was ~16KB) — microphone visualizer
 constexpr uint32_t LIVE_AUDIO_TX_STACK_WORDS = 4096;  // 4 KB — dormant synthetic live-PCM UART producer
 constexpr uint32_t CM5_PRESENCE_STACK_BYTES = 2048;   // 2 KB — notification/deadline-only CM5 service lease monitor

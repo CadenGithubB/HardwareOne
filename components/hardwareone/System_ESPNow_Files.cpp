@@ -306,6 +306,22 @@ static uint32_t slotUnwrittenBytes(const FileTransferSlotImpl& s) {
   return left > s.totalSize ? s.totalSize : (uint32_t)left;
 }
 
+// A slot's filename identity hash (FileTransferSlotImpl::filenameHash):
+// strnlen-bounded to the slot's name buffer, so it describes exactly what the
+// slot stores.
+static uint32_t slotNameHash(const char* filename) {
+  return esp_crc32_le(0, (const uint8_t*)filename,
+                      strnlen(filename, sizeof(FileTransferSlotImpl::filename) - 1));
+}
+
+// The test fileSlotsAllocate uses for a duplicate FILE_START: the same
+// transfer in every field, still arriving. CALLER HOLDS gFileSlotsMutex.
+static bool slotIsSameTransfer(const FileTransferSlotImpl& s, uint32_t transferId, uint32_t nameHash,
+                               uint32_t fileSize, uint16_t chunkCount, uint16_t chunkSize, uint8_t kind) {
+  return s.state == FILE_SLOT_RECEIVING && s.transferId == transferId && s.filenameHash == nameHash &&
+         s.totalSize == fileSize && s.totalChunks == chunkCount && s.chunkSize == chunkSize && s.kind == kind;
+}
+
 FileTransferSlot* fileSlotsAllocate(const uint8_t peerMac[6],
                                      uint32_t transferId,
                                      const char* filename,
@@ -338,14 +354,11 @@ FileTransferSlot* fileSlotsAllocate(const uint8_t peerMac[6],
     return nullptr;
   }
 
-  // Filename identity hash. strnlen-bounded to the slot's name buffer (the
-  // handler hands a terminated copy of at most kFileSlotNameMax bytes); the
-  // bound matches the strncpy below so the hash always describes exactly what
-  // the slot stores. This is the stable per-(peer,file) key: unlike
-  // transferId it survives sender retries (each sendFileToMac call draws a
-  // fresh transferId).
-  const uint32_t nameHash = esp_crc32_le(0, (const uint8_t*)filename,
-      strnlen(filename, sizeof(FileTransferSlotImpl::filename) - 1));
+  // Filename identity hash (slotNameHash; the handler hands a terminated copy
+  // of at most kFileSlotNameMax bytes). This is the stable per-(peer,file) key:
+  // unlike transferId it survives sender retries (each sendFileToMac call draws
+  // a fresh transferId).
+  const uint32_t nameHash = slotNameHash(filename);
 
   // Slot scan: find a free slot and resolve conflicts with THIS peer's active
   // slots. Two distinct match kinds, and conflating them is transfer-fatal:
@@ -386,6 +399,7 @@ FileTransferSlot* fileSlotsAllocate(const uint8_t peerMac[6],
   // rejected itself (the sender is fire-and-forget; it would not try again).
   int freeIdx = -1;
   int supersedeIdx = -1;
+  bool peerHasOtherFile = false;  // another ordinary file from this peer is arriving or finalizing
   for (uint8_t i = 0; i < kFileSlots; i++) {
     FileTransferSlotImpl& s = gFileSlots[i];
     if (s.state == FILE_SLOT_FREE) {
@@ -395,20 +409,31 @@ FileTransferSlot* fileSlotsAllocate(const uint8_t peerMac[6],
     if (memcmp(s.peerMac, peerMac, 6) != 0) continue;
     // COMPLETING slots belong to their cmd_exec finalize/abort job. Their
     // staging file carries the slot index, so it can never be the one this new
-    // transfer is about to open — no interlock needed here.
-    if (s.state != FILE_SLOT_RECEIVING) continue;
+    // transfer is about to open — no interlock needed here. An ordinary file
+    // still being finalized counts as this peer's file in flight (ARTEX #49):
+    // its bytes are not yet in the inbox the push cap measures. A failed stream
+    // being torn down lands nowhere, so it does not count (as in
+    // fileSlotsPeerFileBytes).
+    if (s.state != FILE_SLOT_RECEIVING) {
+      if (s.state == FILE_SLOT_COMPLETING && kind == 0 && s.kind == 0 && !(s.streaming && s.streamFailed))
+        peerHasOtherFile = true;
+      continue;
+    }
 
     const bool sameId   = (s.transferId == transferId);
     const bool sameFile = (s.filenameHash == nameHash);
-    if (!sameId && !sameFile) continue;
+    if (!sameId && !sameFile) {
+      // kind 0: an ordinary file; a failed stream being torn down holds nothing.
+      if (kind == 0 && s.kind == 0 && !(s.streaming && s.streamFailed)) peerHasOtherFile = true;
+      continue;
+    }
 
     // A true duplicate FILE_START must describe the SAME transfer in every
     // field, not just carry the same transferId. The id is random, but a
     // 32-bit draw can repeat — adopting that slot would pour a
     // different file into the old one's buffer at the old one's offsets and
     // then report the failure against the WRONG filename.
-    if (sameId && sameFile && s.totalSize == fileSize &&
-        s.totalChunks == chunkCount && s.chunkSize == chunkSize && s.kind == kind) {
+    if (slotIsSameTransfer(s, transferId, nameHash, fileSize, chunkCount, chunkSize, kind)) {
       DEBUG_ESPNOWF("[FileSlots] duplicate FILE_START for slot %u (transferId=%lu) — reusing, %u/%u chunks so far",
                     (unsigned)i, (unsigned long)transferId,
                     (unsigned)s.receivedChunks, (unsigned)s.totalChunks);
@@ -420,6 +445,14 @@ FileTransferSlot* fileSlotsAllocate(const uint8_t peerMac[6],
     // file, fresh transferId — sendFileToMac draws one per call) or a reused id
     // describing a different file. Either way it can never complete.
     if (supersedeIdx < 0) supersedeIdx = (int)i;
+  }
+
+  // One ordinary file per sender at a time (ARTEX #49): one peer cannot hold
+  // every slot. Bond answers (kind 1) come only from the bond partner.
+  if (peerHasOtherFile) {
+    WARN_ESPNOWF("[FileSlots] BUSY: a file from this peer is still arriving or being stored");
+    setErr(kFileSlotErrBusy);
+    return nullptr;
   }
 
   // FILE-3: storage admission, before anything is torn down for the newcomer.
@@ -589,6 +622,41 @@ FileTransferSlot* fileSlotsFindByTransfer(const uint8_t peerMac[6], uint32_t tra
     }
   }
   return nullptr;
+}
+
+FileSlotStartMatch fileSlotsMatchStart(const uint8_t peerMac[6], uint32_t transferId, const char* filename,
+                                       uint32_t fileSize, uint16_t chunkCount, uint16_t chunkSize, uint8_t kind) {
+  if (!gFileSlots || !peerMac || !filename) return FILE_SLOT_START_NONE;
+  FileSlotsLockGuard g;
+  if (!g.ok) return FILE_SLOT_START_BUSY;
+  const uint32_t nameHash = slotNameHash(filename);
+  FileSlotStartMatch match = FILE_SLOT_START_NONE;
+  // Every slot is looked at: a superseded streaming slot may still share the id
+  // while it is torn down.
+  for (uint8_t i = 0; i < kFileSlots; i++) {
+    const FileTransferSlotImpl& s = gFileSlots[i];
+    if (s.state == FILE_SLOT_FREE || s.transferId != transferId || memcmp(s.peerMac, peerMac, 6) != 0) continue;
+    if (slotIsSameTransfer(s, transferId, nameHash, fileSize, chunkCount, chunkSize, kind)) {
+      return FILE_SLOT_START_DUPLICATE;
+    }
+    match = FILE_SLOT_START_OTHER;
+  }
+  return match;
+}
+
+uint32_t fileSlotsPeerFileBytes(const uint8_t peerMac[6]) {
+  if (!gFileSlots || !peerMac) return 0;
+  FileSlotsLockGuard g(kFileSlotsLockWait);
+  if (!g.ok) return 0;
+  uint64_t bytes = 0;
+  for (uint8_t i = 0; i < kFileSlots; i++) {
+    const FileTransferSlotImpl& s = gFileSlots[i];
+    if (s.state != FILE_SLOT_RECEIVING && s.state != FILE_SLOT_COMPLETING) continue;
+    if (s.kind != 0 || memcmp(s.peerMac, peerMac, 6) != 0) continue;
+    if (s.streaming && s.streamFailed) continue;  // being torn down: lands nowhere
+    bytes += ((uint64_t)s.totalSize + 4095u) & ~(uint64_t)4095u;
+  }
+  return bytes > UINT32_MAX ? UINT32_MAX : (uint32_t)bytes;
 }
 
 bool fileSlotsWriteChunk(FileTransferSlot* slot,

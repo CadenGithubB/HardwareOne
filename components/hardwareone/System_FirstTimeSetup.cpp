@@ -763,9 +763,9 @@ void firstTimeSetupIfNeeded() {
     }
 
     // Step 2: Save WiFi credentials and connect using the proven connection infrastructure
-    broadcastOutput("Connecting to WiFi: " + restoreSsid);
+    broadcastOutput(String("Connecting to WiFi: ") + LogSafeText(restoreSsid).c_str());
 #if ENABLE_OLED_DISPLAY
-    showOledMessage(("Connecting WiFi:\n" + restoreSsid).c_str(), false);
+    showOledMessage((String("Connecting WiFi:\n") + LogSafeText(restoreSsid).c_str()).c_str(), false);
 #endif
 
     const WifiNetworkSaveResult wifiSaved =
@@ -778,7 +778,7 @@ void firstTimeSetupIfNeeded() {
 #endif
       continue;
     }
-    broadcastOutput("WiFi network: " + restoreSsid);
+    broadcastOutput(String("WiFi network: ") + LogSafeText(restoreSsid).c_str());
 
     // Use the project's standard WiFi connection (ESP-IDF API internally).
     // The wizard runs on the boot task, so a console keystroke may skip it.
@@ -806,7 +806,11 @@ void firstTimeSetupIfNeeded() {
       broadcastOutput("  RESTORE MODE ACTIVE");
       broadcastOutput("========================================");
       broadcastOutput("");
-      broadcastOutput("Device IP: " + ipStr);
+      broadcastOutput("Device IP:    " + ipStr);
+      broadcastOutput(String("Restore code: ") + migrationRestoreCode());
+      broadcastOutput("");
+      broadcastOutput("Enter both in the Migration Tool. The device takes a backup only");
+      broadcastOutput("with this code. Type 'newcode' here for a new one.");
       broadcastOutput("");
       broadcastOutput("IMPORTANT: Do NOT connect to this device directly.");
       broadcastOutput("Instead, use the HardwareOne Migration Tool browser application");
@@ -826,10 +830,11 @@ void firstTimeSetupIfNeeded() {
       // The full restore message doesn't fit the OLED (showOledMessage shows ~5
       // lines), so present it as flip-able pages — A = next, B = back. Serial
       // (above) shows the whole thing at once. Pages are rendered in the wait loop.
-      String rtitles[3] = { "Restore Mode", "Device IP", "Get the Tool" };
+      String rtitles[3] = { "Restore Mode", "Code", "Get the Tool" };
       String rbodies[3];
       rbodies[0] = "Send a .hwbackup via Migration Tool, then confirm on OLED/serial.";
-      rbodies[1] = "  " + ipStr + "\n\nPoint the Migration Tool at this address.";
+      rbodies[1] = "  " + ipStr + "\nCode " + migrationRestoreCode() +
+                   "\n\nEnter both in the\nMigration Tool.";
       rbodies[2] = "github.com/\nCadenGithubB/\nHardwareOne-\nMigration-Tool";
       const int RPAGES = 3;
       int rpage = 0;
@@ -842,7 +847,19 @@ void firstTimeSetupIfNeeded() {
       uint32_t lastBtnState = 0xFFFFFFFF;
       bool btnStateInit = false;
 #endif
+#if ENABLE_OLED_DISPLAY
+      bool codeLockShown = false;
+#endif
       while (!gRestoreComplete && !goBack) {
+#if ENABLE_OLED_DISPLAY
+        // Too many wrong codes closed the upload: say so where the code was.
+        if (migrationRestoreCodeLocked() && !codeLockShown) {
+          rbodies[1] = "Too many wrong\ncodes. Type\nnewcode on serial\nor press B.";
+          rpage = 1;
+          lastRpage = -1;
+          codeLockShown = true;
+        }
+#endif
         if (migrationRestoreAwaitingConfirm()) {
           broadcastOutput("");
           // Provenance first, so a bundle raced in by someone else on the LAN
@@ -909,6 +926,16 @@ void firstTimeSetupIfNeeded() {
           line.trim();
           if (line.equalsIgnoreCase("back") || line.equalsIgnoreCase("cancel")) {
             goBack = true;
+          } else if (line.equalsIgnoreCase("newcode")) {
+            migrationNewRestoreCode();
+            broadcastOutput(String("New restore code: ") + migrationRestoreCode());
+#if ENABLE_OLED_DISPLAY
+            rbodies[1] = "  " + ipStr + "\nCode " + migrationRestoreCode() +
+                         "\n\nEnter both in the\nMigration Tool.";
+            rpage = 1;
+            lastRpage = -1;
+            codeLockShown = false;
+#endif
           }
         }
 

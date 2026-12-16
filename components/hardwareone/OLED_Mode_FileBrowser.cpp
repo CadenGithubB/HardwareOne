@@ -42,6 +42,7 @@
 #include "System_CommandTypes.h"    // ExecReq::DeferredFn (submitDeferredToCmdExec)
 #include "System_Utils.h"  // submitDeferredToCmdExec
 #include "System_ESPNow.h"
+#include "System_ESPNow_CredentialCore.h"  // espnowcred::wipe — the Send login's password copies
 #endif
 
 // Thin wrapper over the shared oledAuthContext() builder — names the file-
@@ -349,7 +350,14 @@ EXT_RAM_BSS_ATTR FileBrowserRenderData fileBrowserRenderData = {0};  // Non-stat
 EXT_RAM_BSS_ATTR static FilePickerRequest sPickerReq;  // PSRAM: display/cmd task context (initializer dropped: .ext_ram.bss is zeroed)
 static bool sPickerActive = false;
 
+#if ENABLE_ESPNOW
+static void sendLoginReset();  // ESP-NOW Send login prompts (defined below)
+#endif
+
 void oledFileBrowserResetSessionState() {
+#if ENABLE_ESPNOW
+  sendLoginReset();
+#endif
   // A picker callback and file/action buffers belong to the identity that
   // opened them. Drop them silently at a session boundary; firing a cancel
   // callback would execute old-identity behavior under the replacement user.
@@ -780,15 +788,31 @@ static void peerActivate() {
 // ----------------------------------------------------------------------------
 // ESP-NOW Send: defer sendFileToMac onto cmd_exec so the multi-second
 // FILE_START/DATA/END pump never blocks the OLED render/input task.
-struct EspNowSendFileJob { uint8_t mac[6]; char path[FILE_MANAGER_MAX_PATH]; };
+struct EspNowSendFileJob {
+  uint8_t mac[6];
+  char path[FILE_MANAGER_MAX_PATH];
+  bool withLogin;                               // false: the bond partner, no login
+  char user[kPublicUsernameMaxLen + 1];         // the receiving device's account
+  char password[kPublicPasswordMaxLen + 1];     // wiped before the job is freed
+};
+
+// The receiver's login for the one firePickerCallback that hands the picked
+// file to espnowSendOnPicked; null = send without one. Set and cleared by
+// sendLoginPoll around that call only.
+static const char* sSendLoginUserArg = nullptr;
+static const char* sSendLoginPassArg = nullptr;
+
 static void runEspNowSendFile(void* arg) {
   EspNowSendFileJob* j = (EspNowSendFileJob*)arg;
   if (!j) return;
   FileSendOutcome out;
   {
     SYSTEM_IDENTITY_SCOPE("oled.espnow.sendfile");  // read the local file at device level
-    out = sendFileToMacResult(j->mac, String(j->path));
+    out = j->withLogin
+        ? sendFileToMacResult(j->mac, String(j->path), kEspNowFileKindFile, j->user, j->password)
+        : sendFileToMacResult(j->mac, String(j->path));
   }
+  espnowcred::wipe(j->password, sizeof(j->password));
   // Completion confirmation (cmd_exec task), the receiver's answer (1.0 step
   // 7): Stored, Not stored (with the reason when it fits the toast), or
   // Unknown (no answer: check the peer's inbox). NoSession: nothing went out,
@@ -820,8 +844,133 @@ static void espnowSendOnPicked(const char* fullPath, bool cancelled) {
   if (!j) { oledToastShow("Send failed", oled_message::kErrorDurationMs, OledUiIcon::ERROR); return; }
   memcpy(j->mac, mac, 6);
   strlcpy(j->path, fullPath, sizeof(j->path));
-  if (!submitDeferredToCmdExec(runEspNowSendFile, j)) { free(j); oledToastShow("Send failed", oled_message::kErrorDurationMs, OledUiIcon::ERROR); return; }
+  j->withLogin = sSendLoginUserArg != nullptr;
+  j->user[0] = '\0';
+  j->password[0] = '\0';
+  if (j->withLogin) {
+    strlcpy(j->user, sSendLoginUserArg, sizeof(j->user));
+    strlcpy(j->password, sSendLoginPassArg ? sSendLoginPassArg : "", sizeof(j->password));
+  }
+  if (!submitDeferredToCmdExec(runEspNowSendFile, j)) {
+    espnowcred::wipe(j->password, sizeof(j->password));
+    free(j);
+    oledToastShow("Send failed", oled_message::kErrorDurationMs, OledUiIcon::ERROR);
+    return;
+  }
   oledToastShow("Sending file...");  // instant feedback; the receiver's answer follows on completion
+}
+
+// ----------------------------------------------------------------------------
+// ESP-NOW Send login (owner decision): a push is stored only with an account
+// on the receiving device, so the picked file waits here while the keyboard
+// asks for that device's user name, then its password (masked, no dictation).
+// The bond partner takes a send without a login, so it is offered a skip
+// first. Cancel at either keyboard returns to the picker list, nothing sent.
+// Runs from the prepare pass (display task); confirm callbacks only move the
+// stage, the prepare pass acts on it.
+enum class SendLoginStage : uint8_t { NONE = 0, ASK_SKIP, SKIP_CHOSEN, LOGIN_CHOSEN, USER, PASSWORD };
+static SendLoginStage sSendLoginStage = SendLoginStage::NONE;
+EXT_RAM_BSS_ATTR static char sSendLoginPath[FILE_MANAGER_MAX_PATH];   // the picked file
+EXT_RAM_BSS_ATTR static char sSendLoginUser[kPublicUsernameMaxLen + 1];  // public; the password is never kept here
+
+static void sendLoginReset() {
+  // A half-typed password lives in the shared keyboard buffer: clear it too.
+  if ((sSendLoginStage == SendLoginStage::USER || sSendLoginStage == SendLoginStage::PASSWORD) &&
+      (oledKeyboardIsActive() || oledKeyboardIsCompleted() || oledKeyboardIsCancelled())) {
+    oledKeyboardReset();
+  }
+  sSendLoginStage = SendLoginStage::NONE;
+  memset(sSendLoginPath, 0, sizeof(sSendLoginPath));
+  memset(sSendLoginUser, 0, sizeof(sSendLoginUser));
+}
+
+static bool sendTargetIsBondPartner() {
+#if ENABLE_BONDED_MODE
+  uint8_t bond[6];
+  return BondedPeer::isPaired() && BondedPeer::peerMacBytes(bond) && memcmp(bond, sEspNowCtxMac, 6) == 0;
+#else
+  return false;
+#endif
+}
+
+static void sendLoginAskUser() {
+  sSendLoginStage = SendLoginStage::USER;
+  oledKeyboardInit("Peer user:", "", (int)kPublicUsernameMaxLen,
+                   OledKeyboardDictationPolicy::ALLOW_PLAINTEXT);
+}
+
+// Guarded on the stage: a confirm answered after the user left is ignored.
+static void sendLoginSkipYes(void*) {
+  if (sSendLoginStage == SendLoginStage::ASK_SKIP) sSendLoginStage = SendLoginStage::SKIP_CHOSEN;
+}
+static void sendLoginSkipNo(void*) {
+  if (sSendLoginStage == SendLoginStage::ASK_SKIP) sSendLoginStage = SendLoginStage::LOGIN_CHOSEN;
+}
+
+// The picker chose a file in SEND context: ask before handing it on.
+static void sendLoginStart(const char* fullPath) {
+  sendLoginReset();
+  strlcpy(sSendLoginPath, fullPath, sizeof(sSendLoginPath));
+  if (sendTargetIsBondPartner() &&
+      oledConfirmRequest("Bond partner:", "Skip login?", sendLoginSkipYes, nullptr, true, sendLoginSkipNo)) {
+    sSendLoginStage = SendLoginStage::ASK_SKIP;
+    return;
+  }
+  sendLoginAskUser();
+}
+
+// Prepare-pass poll. True when the file was handed on (the picker popped
+// back to OLED_ESPNOW): the caller ends this pass.
+static bool sendLoginPoll() {
+  switch (sSendLoginStage) {
+    case SendLoginStage::SKIP_CHOSEN:
+      sSendLoginStage = SendLoginStage::NONE;
+      firePickerCallback(sSendLoginPath, false);  // no login args: a bond send
+      sendLoginReset();
+      return true;
+    case SendLoginStage::LOGIN_CHOSEN:
+      sendLoginAskUser();
+      return false;
+    case SendLoginStage::USER:
+      if (oledKeyboardIsCompleted()) {
+        strlcpy(sSendLoginUser, oledKeyboardGetText(), sizeof(sSendLoginUser));
+        oledKeyboardReset();
+        if (sSendLoginUser[0] == '\0') {
+          oledToastShow("No user - not sent", oled_message::kErrorDurationMs, OledUiIcon::ERROR);
+          sendLoginReset();
+          return false;
+        }
+        sSendLoginStage = SendLoginStage::PASSWORD;
+        oledKeyboardInit("Peer password:", "", (int)kPublicPasswordMaxLen,
+                         OledKeyboardDictationPolicy::DENY, /*masked=*/true);
+      } else if (oledKeyboardIsCancelled()) {
+        oledKeyboardReset();
+        sendLoginReset();
+      }
+      return false;
+    case SendLoginStage::PASSWORD:
+      if (oledKeyboardIsCompleted()) {
+        char password[kPublicPasswordMaxLen + 1];
+        strlcpy(password, oledKeyboardGetText(), sizeof(password));
+        oledKeyboardReset();  // clears the keyboard's copy
+        sSendLoginStage = SendLoginStage::NONE;
+        sSendLoginUserArg = sSendLoginUser;
+        sSendLoginPassArg = password;
+        firePickerCallback(sSendLoginPath, false);  // espnowSendOnPicked copies both into the job
+        sSendLoginUserArg = nullptr;
+        sSendLoginPassArg = nullptr;
+        espnowcred::wipe(password, sizeof(password));
+        sendLoginReset();
+        return true;
+      }
+      if (oledKeyboardIsCancelled()) {
+        oledKeyboardReset();
+        sendLoginReset();
+      }
+      return false;
+    default:
+      return false;
+  }
 }
 
 // ----------------------------------------------------------------------------
@@ -1012,7 +1161,12 @@ void prepareFileBrowserData() {
       sFbLevel = FbLevel::ACTION_MENU;   // back to the menu, nothing changed
     }
   }
-  
+
+#if ENABLE_ESPNOW
+  // ESP-NOW Send login prompts; true = the file went on and the picker popped.
+  if (sendLoginPoll()) return;
+#endif
+
   // Process pending navigation actions (filesystem I/O happens here, OUTSIDE I2C transaction)
   if (sFileBrowserPendingAction != FileBrowserPendingAction::NONE) {
     switch (sFileBrowserPendingAction) {
@@ -1031,6 +1185,14 @@ void prepareFileBrowserData() {
             }
 
             if (sPickerActive) {
+#if ENABLE_ESPNOW
+              // ESP-NOW Send: ask for the receiver's login first (sendLoginPoll
+              // fires the callback once it has it).
+              if (sEspNowCtx == EspNowFileCtx::SEND) {
+                sendLoginStart(fullPath.c_str());
+                break;
+              }
+#endif
               // Picker mode wins: fire callback and pop. firePickerCallback
               // clears sFileBrowserPendingAction itself, but we return early
               // here too so the post-switch `= NONE` below doesn't re-clobber
@@ -1683,6 +1845,9 @@ static void fileBrowserOnEnter(bool isForward) {
     sFbLevel = FbLevel::LIST;
     sFbRenameActive = false;
     sFbViewScroll = 0;
+#if ENABLE_ESPNOW
+    sendLoginReset();  // a Send login left via Home does not carry over
+#endif
   }
 }
 

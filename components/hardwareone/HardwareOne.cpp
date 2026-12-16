@@ -375,6 +375,12 @@ void appendCommandToFeed(const char* source, const String& cmd, const String& us
       liveAudioIsHousekeepingCommand(cmd.c_str())) return;
   String prefix = originPrefix(source, user, ip, "$ ");
   String line = prefix + redactCmdForAudit(cmd);
+  // Every reader of the shared mirror renders this line, so a command line must
+  // not carry terminal control (ESC[2J would blank their view) or line breaks.
+  for (unsigned int i = 0; i < line.length(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(line[i]);
+    if ((c < 0x20 && c != '\t') || c == 0x7F) line.setCharAt(i, '?');
+  }
   // Write directly to web mirror (command feed, not via debug queue)
   if (gWebMirror.buf) {
     gWebMirror.appendDirect(line.c_str(), line.length(), true);
@@ -1350,7 +1356,9 @@ static void bootAutostartHttp(bool httpWanted) {
   if (httpWanted && netUp()) {
     if (isHttpServerRunning()) return;  // a post-join reconcile already started it
     runUnifiedSystemCommand("openhttp");
-    BROADCAST_PRINTF("%s%s", gServerIsHttps ? "HTTPS server started. Try: https://" : "HTTP server started. Try: http://", netLocalIpText().c_str());
+    // A failed start (HTTPS on but unusable) already broadcast why and the fix.
+    if (isHttpServerRunning())
+      BROADCAST_PRINTF("%s%s", gServerIsHttps ? "HTTPS server started. Try: https://" : "HTTP server started. Try: http://", netLocalIpText().c_str());
   } else if (!httpWanted) {
     broadcastOutput("HTTP server available. Use 'openhttp' or quick settings (SELECT button) to start.");
   } else {
@@ -1682,11 +1690,8 @@ void hardwareone_setup() {
     }
   }
 
-  // Key-epoch recovery is not conditional on settings.json being readable.
-  // readSettingsJson() already selected using settings + identity blobs; on a
-  // missing/failed load this fallback uses the standalone identity blob (or
-  // the current hardware key on a genuinely fresh device). Run it before any
-  // later identity load, without rewriting either file.
+  // Boot check and log of the single device key, also when settings.json was
+  // missing or unreadable (no-op if readSettingsJson() already ran it).
   ensureDeviceKeyEpochSelected();
 
   // Debug flags persist in their own DEBUG_JSON_FILE (split out of settings.json).

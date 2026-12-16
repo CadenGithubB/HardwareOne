@@ -6,7 +6,7 @@
   <img alt="Hardware One logo" src="assets/logo-black.svg" width="140">
 </picture>
 
-# Hardware One v1.0.0
+# Hardware One v1.1.0
 
 **Hardware One is a shared firmware framework for creating ESP32 devices that can communicate and work together.**
 

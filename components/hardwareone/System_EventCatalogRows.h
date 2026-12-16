@@ -236,4 +236,6 @@ HW1_EVENT_CATALOG_KIND_ROW(SYSEVT_STT_SEGMENT,         "stt_segment", SYSEVT_FAM
 HW1_EVENT_CATALOG_KIND_ROW(SYSEVT_STT_SPEAKER,         "stt_speaker", SYSEVT_FAM_MEDIA)          /* a segment was attributed to a speaker  subject=speaker number detail=segment */
   /* --- Device internal heap (event-only: automations, `events`, events.log) --- */
 HW1_EVENT_CATALOG_KIND_ROW(SYSEVT_HEAP_LOW,            "heap_low", SYSEVT_FAM_SYSTEM)            /* internal heap free < 25 KB or largest block < 16 KB; once per episode, 60 s cooldown  subject=free bytes detail="largest <bytes>" */
+  /* --- Web server start failure --- */
+HW1_EVENT_CATALOG_KIND_ROW(SYSEVT_HTTPS_START_FAILED,  "https_start_failed", SYSEVT_FAM_NETWORK)   /* HTTPS is on but could not start, so the web UI is off; retried at each WiFi join  subject=https detail=no_filesystem|cert_missing|cert_mismatch|ssl_start_failed */
 #endif

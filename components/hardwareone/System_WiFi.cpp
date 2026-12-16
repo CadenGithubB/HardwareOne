@@ -47,6 +47,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include "mbedtls/platform_util.h"  // mbedtls_platform_zeroize — key PEM copy, STA config
 #if ENABLE_HTTPS
 #include <FS.h>
 #include "System_VFS.h"   // VFS::*Guarded + systemAuth (Phase 2 perm refactor)
@@ -54,7 +55,6 @@
 #include <time.h>
 #include "mbedtls/x509_crt.h"
 #include "mbedtls/pk.h"
-#include "mbedtls/platform_util.h"  // mbedtls_platform_zeroize — key PEM copy
 #include "mbedtls/rsa.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/ctr_drbg.h"
@@ -689,7 +689,7 @@ const char* cmd_wifiadd(const String& originalCmd) {
     return "Error: invalid arguments — Usage: wifiadd <ssid> <pass> [priority] [hidden0|1]";
   }
   String ssid = a.arg(0);
-  String pass = a.arg(1);
+  const String& pass = a.arg(1);  // no copy: `a` wipes the line when it goes
   int pri = 0;  // 0: not given
   if (a.has(2)) {
     if (!parseIntArg(a.arg(2), pri)) return kCommandReplyNotANumber;
@@ -1684,7 +1684,7 @@ static bool emitWifiScanText(const WifiScanRecord& record, uint16_t index,
   char bssid[18];
   formatWifiBssid(record.bssid, bssid);
   snprintf(getDebugBuffer(), 1024, "  %u) '%s'  RSSI=%ld  BSSID=%s",
-           (unsigned)index + 1, record.ssid, (long)record.rssi, bssid);
+           (unsigned)index + 1, LogSafeText(record.ssid).c_str(), (long)record.rssi, bssid);
   broadcastOutput(getDebugBuffer());
   return true;
 }
@@ -1973,8 +1973,6 @@ static bool connectWifiTargetWithin(const WifiConnectionTarget& nw, unsigned lon
     DEBUG_WIFIF("[connectWiFiTargetWithin] WARNING: Password is empty (open network?)");
   }
 
-  String actualPassword = nw.password;
-
   // CRITICAL: Use ESP-IDF WiFi API directly to bypass Arduino WiFi library bug
   // The Arduino WiFi.begin() sometimes fails to start the connection state machine
   // Solution: Use esp_wifi_* functions directly for reliable connection
@@ -2015,6 +2013,9 @@ static bool connectWifiTargetWithin(const WifiConnectionTarget& nw, unsigned lon
 
   // Step 5: Configure WiFi credentials using ESP-IDF
   wifi_config_t wifi_config = {};
+  // Clears the PSK copy on every return; declared here so the recovery
+  // esp_wifi_set_config further down still sees it.
+  struct CfgWipe {wifi_config_t& c;~CfgWipe(){mbedtls_platform_zeroize(&c, sizeof(c));}} cfgWipe{wifi_config};
   memset(&wifi_config, 0, sizeof(wifi_config_t));
 
   // Copy SSID
@@ -2035,8 +2036,8 @@ static bool connectWifiTargetWithin(const WifiConnectionTarget& nw, unsigned lon
   // Copy password (use decrypted version)
   // Same contract as the SSID above. Only a 64-hex-digit raw PSK reaches full
   // width; every legal 8-63 char ASCII passphrase is unaffected either way.
-  size_t pass_len = min((size_t)actualPassword.length(), sizeof(wifi_config.sta.password));
-  memcpy(wifi_config.sta.password, actualPassword.c_str(), pass_len);
+  size_t pass_len = min((size_t)nw.password.length(), sizeof(wifi_config.sta.password));
+  memcpy(wifi_config.sta.password, nw.password.c_str(), pass_len);
 
   // WPA_WPA2_PSK (auto-detect) for a network with a password. A saved open
   // network has none: any threshold above OPEN makes the driver skip its AP.
@@ -2588,7 +2589,18 @@ const char* cmd_httpstart(const String& argsInput) {
   
   // Check if server started successfully
   if (server != NULL) {
-    return gServerIsHttps ? "HTTPS server started" : "HTTP server started";
+    if (!gServerIsHttps) return "HTTP server started";
+    return webHttpsRedirectRunning()
+        ? "HTTPS server started (port 80 redirects to it)"
+        : "HTTPS server started on port 443. Warning: the port 80 redirect did not start, so http:// addresses get no answer.";
+  }
+  // HTTPS on but not startable: the server stays off rather than serving plain HTTP.
+  if (const char* why = webServerStartFailure()) {
+    if (!ensureDebugBuffer()) return "Error: HTTPS could not start; the web UI is off";
+    snprintf(getDebugBuffer(), 1024,
+             "Error: HTTPS could not start (%s); the web UI is off. "
+             "Run 'certgen' then 'openhttp', or 'httpsenabled 0' then 'openhttp'.", why);
+    return getDebugBuffer();
   }
   return "Error: Failed to start HTTP server";
 }
@@ -2733,6 +2745,7 @@ const char* cmd_certgen(const String& argsInput) {
   mbedtls_ctr_drbg_context* ctr_drbg = (mbedtls_ctr_drbg_context*)ps_alloc(sizeof(mbedtls_ctr_drbg_context), AllocPref::RequirePsram, "wifi.cert.drbg");
   unsigned char* certPem = NULL;
   unsigned char* keyPem = NULL;
+  bool fixedWindow = true;
 
   if (!key || !crt || !entropy || !ctr_drbg) {
     heap_caps_free(key); heap_caps_free(crt); heap_caps_free(entropy); heap_caps_free(ctr_drbg);
@@ -2811,13 +2824,18 @@ const char* cmd_certgen(const String& argsInput) {
     }
   }
 
-  // Validity: now to 10 years from now
+  // Validity: 10 years from now when a local source set the clock this boot
+  // (RTC, timeset, CM5). Otherwise the fixed window from 2024-03-01: SNTP is
+  // unauthenticated (an on-path attacker at first setup could date the
+  // certificate into the future), and a clock carried over a restart or taken
+  // from the mesh or the ring is not vouched for. The source is read after
+  // the time, so a step between the two reads falls back too.
   {
     time_t now = time(NULL);
-    // Fallback: 2024-03-01 if the clock is not set. System_Clock owns that
-    // question; `now < 100000` let a certificate be dated 1970 once the device
-    // had been up 28 hours without a time source.
-    if (!Clock::isValidEpoch(now)) now = 1709251200;
+    const Clock::SyncSource src = Clock::syncSource();
+    fixedWindow = !Clock::isValidEpoch(now) ||
+                  (src != Clock::SYNC_RTC && src != Clock::SYNC_MANUAL && src != Clock::SYNC_CM5);
+    if (fixedWindow) now = 1709251200;
     struct tm tmStart, tmEnd;
     time_t expiry = now + (3650LL * 86400);
     gmtime_r(&now, &tmStart);
@@ -2867,9 +2885,8 @@ const char* cmd_certgen(const String& argsInput) {
     // size) before replacing either, so a full filesystem or a short write
     // leaves the previous key and certificate in place as a matching pair.
     // Only a failed second rename can leave a new key beside the old
-    // certificate. HTTPS start checks only that both files are non-empty and
-    // httpd_ssl_start does not check that they match, so in that case the
-    // server still starts on 443 and every TLS handshake fails (no HTTP
+    // certificate. HTTPS start refuses a pair that does not match
+    // (webLoadHttpsCertPair), so the web server then stays off (no HTTP
     // fallback) until certgen succeeds or httpsEnabled is set to 0.
     const AuthContext certAuth = VFS::systemAuth(VFS::Scopes::CERTS, "wifi.cert.gen");
     const String keyPath = HW1_HTTPS_KEY_PATH;
@@ -2897,7 +2914,7 @@ const char* cmd_certgen(const String& argsInput) {
       VFS::removeGuarded(certTmp, certAuth);
       snprintf(gDebugBuffer, 1024,
                "Error: New key saved but the certificate could not be moved into place, so they no longer match. "
-               "With httpsenabled 1, HTTPS connections will fail after a reboot until certgen succeeds "
+               "With httpsenabled 1 the web UI stays off at its next start until certgen succeeds "
                "(or set httpsenabled 0).");
       goto cleanup;
     }
@@ -2907,10 +2924,14 @@ const char* cmd_certgen(const String& argsInput) {
     "Self-signed %s certificate generated and saved:\n"
     "  Cert: " HW1_HTTPS_CERT_PATH "\n"
     "  Key:  " HW1_HTTPS_KEY_PATH "\n"
+    "%s"
     "Run 'certinfo' to view details.\n"
     "Enable HTTPS: httpsenabled 1\n"
-    "Then reboot to activate.",
-    useRsa ? "RSA-2048" : "ECDSA P-256");
+    "Then reboot (from the web UI), or closehttp + openhttp from serial or the OLED\n"
+    "(just 'openhttp' if the web UI is off).\n"
+    "Browsers warn about a self-signed certificate: accept it once per browser.",
+    useRsa ? "RSA-2048" : "ECDSA P-256",
+    fixedWindow ? "  Valid 2024-03-01 to 2034-02-27 (the clock source is not trusted for certificate dates)\n" : "");
   systemEventPost(SYSEVT_CERT_GENERATED, "HardwareOne", useRsa ? "RSA-2048" : "ECDSA P-256");
 
 cleanup:
@@ -2970,12 +2991,12 @@ const CommandEntry wifiCommands[] = {
   { "ntpsync",   "Sync time with NTP server.",               false, cmd_ntpsync },
   { "ntpstatus", "Show NTP configuration and sync state.",   false, cmd_ntpstatus },
 #if ENABLE_HTTP_SERVER
-  { "openhttp", "Start HTTP server.", true, cmd_httpstart },
+  { "openhttp", "Start the web server: HTTPS on 443 with port 80 redirecting when httpsenabled is 1 (left off with an error if HTTPS cannot start), else plain HTTP.", true, cmd_httpstart },
   { "closehttp", "Stop HTTP server; it stays off across later WiFi joins until openhttp.", true, cmd_httpstop },
   { "httpstatus", "Show HTTP server status. (add 'json' for JSON output)", false, cmd_httpstatus },
 #endif
   { "certinfo", "Show HTTPS certificate details.", false, cmd_certinfo },
-  { "certgen", "Generate self-signed HTTPS certificate: [rsa] (default: ECDSA P-256)", true, cmd_certgen, "Usage: certgen [rsa]  Default: ECDSA P-256 (~1s). Use 'certgen rsa' for RSA-2048 (~30-60s).", /*requiresSuperAdmin=*/true },
+  { "certgen", "Generate a self-signed HTTPS certificate, replacing the current one: [rsa] (default: ECDSA P-256). Used at the next web server start: reboot (from the web UI), or closehttp + openhttp from serial or the OLED.", true, cmd_certgen, "Usage: certgen [rsa]  Default: ECDSA P-256 (~1s). Use 'certgen rsa' for RSA-2048 (~30-60s).", /*requiresSuperAdmin=*/true },
 };
 
 const size_t wifiCommandsCount = sizeof(wifiCommands) / sizeof(wifiCommands[0]);
@@ -3570,7 +3591,7 @@ extern const SettingsModule wifiSettingsModule = {
 static const SettingEntry kHttpSettingsEntries[] = {
   { "httpAutoStart", SETTING_BOOL, &gSettings.httpAutoStart, true, 0, nullptr, 0, 1, "Auto-start at boot", nullptr, false, nullptr, "httpautostart" },
 #if ENABLE_HTTPS
-  { "httpsEnabled", SETTING_BOOL, &gSettings.httpsEnabled, false, 0, nullptr, 0, 1, "Enable HTTPS (requires certs + reboot)", nullptr, false, nullptr, "httpsenabled" },
+  { "httpsEnabled", SETTING_BOOL, &gSettings.httpsEnabled, false, 0, nullptr, 0, 1, "HTTPS for the web UI (off by default; applies at the next server start)", nullptr, false, nullptr, "httpsenabled" },
 #endif
   { "webCliHistorySize", SETTING_INT, &gSettings.webCliHistorySize, 10, 0, nullptr, 1, 100, "Web CLI history size", nullptr, false, nullptr, "webclihistorysize" },
 };

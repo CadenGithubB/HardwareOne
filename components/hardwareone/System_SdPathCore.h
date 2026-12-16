@@ -37,11 +37,12 @@ inline char lower(char c) { return c >= 'A' && c <= 'Z' ? char(c + ('a' - 'A')) 
 
 // First-level card folders with a rule row, a private-tree policy or a system
 // writer of their own: the card twins of /system and /logging_captures, the
-// transcript and note trees, what a collector pulled, the ESP-NOW captures and
-// the icon packs. test_sd_path_core.py fails when kPathRules names a "/sd/..."
-// folder that is missing here.
+// transcript and note trees, what a collector pulled, the ESP-NOW captures,
+// the icon packs and the raw STT captures. Every "/sd/..." folder kPathRules
+// names must be listed here.
 inline constexpr const char* kProtectedFolders[] = {
     "system", "logging_captures", "stt", "g2", "collect", "espnow", "g2_icon_animations",
+    "stt_raw",
 };
 
 inline bool hexDigit(char c) {

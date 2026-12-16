@@ -133,12 +133,13 @@ bundle formats and the ESP-IDF and Arduino core it was built with (`versions jso
   directly after it (a capture's column names or `#` lines, at most eight) nor a row reads as
   `[unsealed line]`. A log file on the card that does not carry this device's mark is moved aside
   to `<name>.foreign-<n>` (in the log folders only); it is never converted.
-- Each HardwareOne NVS namespace (`bootstate`, `hw1cap`, `hw1bootdbg`, `hw1wipe`) holds a u8
-  key `schema` = 1, written the first time the firmware writes to it. Keys are only added under
+- Each HardwareOne NVS namespace (`bootstate`, `hw1cap`, `hw1bootdbg`, `hw1wipe`, `hw1devkey`)
+  holds a u8 key `schema` = 1, written the first time the firmware writes to it. `hw1devkey`
+  holds the blob `rndkey` (32 bytes), the device key of a board whose flash UID cannot be read. Keys are only added under
   that number. A higher value (or a marker that is not a u8) is a newer firmware's namespace:
   this firmware still reads the keys it knows but writes nothing there (the boot counter, the
-  account id mark and the boot-debug switch are not updated, no capture key is minted, and
-  `factoryreset all` cannot be requested), and names it once per boot (`versions`
+  account id mark and the boot-debug switch are not updated, no capture key is minted, no
+  device key is drawn, and `factoryreset all` cannot be requested), and names it once per boot (`versions`
   `state_newer_files`). The OTA namespace `hw1up`, shared with the recovery updater, follows the
   same rule (its own `schema` = 1, checked by both the firmware and the updater): under a newer
   marker neither writes the recovery credential, the journal or `data_schema`, and neither
@@ -207,7 +208,10 @@ bundle formats and the ESP-IDF and Arduino core it was built with (`versions jso
   layout (`HW_OTA_LAYOUT=1`) the erase also removes the recovery updater and the recovery
   credential, so it is refused there unless `HW1_ALLOW_FULL_ERASE=1` is set, and the install after
   it is steps 3-4 of `docs/OTA_DEVICE_SETUP.md`: `migration-flash`
-  (`encrypted-migration-flash` on `feathers3_fe`), then `setpin` or `otapin`.
+  (`encrypted-migration-flash` on `feathers3_fe`), then the recovery credential:
+  `setpsk <wifi password>` and `setpin <different http password>` in the updater, or
+  `otapin <wifi-password> <http-password>` in the main app (12 to 63 printable characters each,
+  no spaces, different; the recovery network starts only when both are set; updater 1.2.0).
 - Signed updates (the OTA manifest, read by the firmware and the recovery updater). Rules for 1.x:
   the JSON envelope's required keys are `format`, `formatVersion` (1), `payload` and `signature`
   with `algorithm`, `keyId` and `value`; any other key is ignored. The 224-byte signed payload

@@ -1837,6 +1837,7 @@ static bool espnowApplyChannel(uint8_t ch, uint32_t lockTimeoutMs = 0) {
         applied = false;
       }
     }
+    sodium_memzero(&ap_config, sizeof(ap_config));  // the copy holds the AP key
     if (esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE) != ESP_OK) {
       applied = false;
     }
@@ -3806,7 +3807,8 @@ V4SendResult v4_send_encrypted_chunked(const uint8_t dst[6], uint8_t type, uint1
   // never sent again as a whole; its sender sees the refusal. A CMD answered
   // busy ends Busy (DESIGN 3.5: terminal, shown at once); the person sends it
   // again. A FILE_START refused busy / no slot ends the file send at once
-  // (DESIGN 3.6), but is sent again after a rekey this device started;
+  // (DESIGN 3.6; sendFileToMacResult itself asks again while a push's login is
+  // checked), but is sent again after a rekey this device started;
   // FILE_END keeps both retries (a busy slot table).
   const bool wholeRetryOk = type != ESPNOW_V4_TYPE_TEXT && type != ESPNOW_V4_TYPE_CMD;
   const bool busyRetryOk = wholeRetryOk && type != ESPNOW_V4_TYPE_FILE_START;
@@ -4470,7 +4472,7 @@ bool v4_send_user_sync(const uint8_t* dst, const char* recvAdminUser, const char
   espnowRemoteCmdBegin(dst, msgId);
   bool result = v4_send_payload_smart(dst, ESPNOW_V4_TYPE_USER_SYNC, ESPNOW_V4_FLAG_ACK_REQ,
                                        msgId, payload, (uint16_t)len, 3);
-  memset(payload, 0, sizeof(payload));  // two passwords
+  sodium_memzero(payload, sizeof(payload));  // two passwords; memset may be elided
   if (!result) espnowRemoteCmdCancel(dst, msgId);
   else if (pendingFrameIsWaiting(msgId, dst)) espnowRemoteCmdQueued(dst, msgId);
   DEBUG_ESPNOW_MESHF("[V4_TX_USER_SYNC] Result: %s", result ? "SUCCESS" : "FAILED");
@@ -7110,9 +7112,13 @@ static V4Verdict v4h_stream(const V4RxCtx& ctx) {
 // A refusal is answered on the FILE_START's ACK, with its reason: a name over
 // 96 bytes (or over what the inbox can store) kTooLarge (F7: never cut), a
 // file over the transfer limit kTooLarge, no slot / no memory kNoSlot, no
-// room on flash kIoError, a malformed start kBadRequest, an unknown kind
+// room on flash kIoError, a malformed start (or an ordinary file reusing a
+// live transferId, v4FileAdmit) kBadRequest, an unknown kind
 // kUnsupported, a bond answer from anyone but the online bond partner
-// kRefused. The sender waits for that ACK and stops at once.
+// kRefused, an ordinary file this device will not take (v4FileAdmit: no login
+// and not asked for, a refused login) kRefused, one whose login is still being
+// checked kBusy. The sender waits for that ACK and stops at once (busy while
+// its login is checked: it asks again).
 //
 // RX gated REQ_PAIRED|REQ_SESSION_ENC (dispatch table) — MAC pairing alone is
 // not enough; TX encrypt-or-fails too.
@@ -7178,6 +7184,300 @@ static bool v4FileBondMagicAllowed(const uint8_t* sndMac, const char* filename) 
 }
 #endif
 
+// ---- Who may put an ordinary file (kind 0) into this device's inbox --------
+// ARTEX #49. Taken when the FILE_START:
+//   - carries a login (a credential block after the name) of a non-guest
+//     account on this device, and the file fits that sender's inbox cap. The
+//     password check runs on cmd_exec (PBKDF2 is too slow for the receive
+//     path): until it has, FILE_START is answered busy and the sender sends it
+//     again (sendFileToMacResult). Same attempt table and lockout as a remote
+//     command;
+//   - is the file this device asked that peer for (espnowfetch): one use,
+//     within kFileExpectMs;
+//   - or comes from the bond partner, which may already run commands here as
+//     an administrator (its sync files, the Files page's pull, FS_GET).
+static constexpr uint32_t kFilePushInboxCap  = 1024u * 1024u;  // one sender's inbox, for a push
+static constexpr uint32_t kFilePushAuthMs    = 20000;          // a login check, pending or decided
+static constexpr uint32_t kFileExpectMs      = 60000;          // a fetch's allowance
+static constexpr uint8_t  kFilePushAuthSlots = 4;
+static constexpr uint8_t  kFileExpectSlots   = 8;
+
+enum : uint8_t { kPushAuthFree = 0, kPushAuthPending, kPushAuthGranted, kPushAuthDenied };
+struct FilePushAuth {
+  uint8_t  mac[6];
+  uint8_t  state;
+  uint8_t  status;      // the FILE_START answer once decided
+  uint32_t transferId;
+  uint32_t totalSize;
+  uint32_t nameHash;
+  uint32_t atMs;
+};
+struct FileExpect {
+  uint8_t  mac[6];
+  bool     used;
+  uint32_t nameHash;
+  uint32_t atMs;
+};
+EXT_RAM_BSS_ATTR static FilePushAuth sFilePushAuth[kFilePushAuthSlots];
+EXT_RAM_BSS_ATTR static FileExpect   sFileExpect[kFileExpectSlots];
+static portMUX_TYPE sFileAdmitLock = portMUX_INITIALIZER_UNLOCKED;
+
+static uint32_t v4FileNameHash(const char* name) {
+  return esp_crc32_le(0, (const uint8_t*)name, strlen(name));
+}
+
+// espnowfetch asked `mac` for a file named `name` (the path's last part).
+static void fileExpectFrom(const uint8_t mac[6], const char* name) {
+  const uint32_t h = v4FileNameHash(name);
+  const uint32_t now = (uint32_t)millis();
+  portENTER_CRITICAL(&sFileAdmitLock);
+  FileExpect* slot = &sFileExpect[0];
+  for (FileExpect& e : sFileExpect) {
+    if (!e.used || (uint32_t)(now - e.atMs) >= kFileExpectMs) { slot = &e; break; }
+    if ((uint32_t)(now - e.atMs) > (uint32_t)(now - slot->atMs)) slot = &e;  // else the oldest
+  }
+  memcpy(slot->mac, mac, 6);
+  slot->nameHash = h;
+  slot->atMs = now;
+  slot->used = true;
+  portEXIT_CRITICAL(&sFileAdmitLock);
+}
+
+static bool fileExpectTake(const uint8_t mac[6], const char* name) {
+  const uint32_t h = v4FileNameHash(name);
+  const uint32_t now = (uint32_t)millis();
+  bool hit = false;
+  portENTER_CRITICAL(&sFileAdmitLock);
+  for (FileExpect& e : sFileExpect) {
+    if (e.used && (uint32_t)(now - e.atMs) < kFileExpectMs && e.nameHash == h && memcmp(e.mac, mac, 6) == 0) {
+      e.used = false;
+      hit = true;
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&sFileAdmitLock);
+  return hit;
+}
+
+struct FilePushAuthWork {
+  uint8_t  mac[6];
+  bool     fits;           // the user name and password fit; else checked against nothing
+  uint32_t transferId;
+  uint32_t totalSize;
+  char     deviceName[33];
+  char     name[kFileSlotNameMax + 1];
+  char     user[32];
+  char     password[32];
+};
+
+// Bytes in `mac`'s inbox, each file rounded up to a 4 KB flash block; stops
+// once past `limit`. cmd_exec only: a directory walk.
+static uint32_t fileInboxHeldBytes(const uint8_t mac[6], uint32_t limit) {
+  char token[13];
+  macToPathToken(mac, token);
+  char dir[40];
+  snprintf(dir, sizeof(dir), "/espnow/received/%s", token);
+  const AuthContext actx = VFS::systemAuth(VFS::Scopes::ESPNOW_RECEIVED, "espnow.inbox_size");
+  FsLockGuard guard("espnow.inbox_size");
+  if (!VFS::existsGuarded(dir, actx)) return 0;
+  File d = VFS::openGuarded(dir, "r", actx);
+  if (!d) return 0;
+  uint32_t held = 0;
+  if (d.isDirectory()) {
+    while (held <= limit) {
+      File e = d.openNextFile();
+      if (!e) break;
+      if (!e.isDirectory()) held += ((uint32_t)e.size() + 4095u) & ~4095u;
+      e.close();
+    }
+  }
+  d.close();
+  return held;
+}
+
+static void filePushAuthSettle(const FilePushAuthWork* w, uint8_t status) {
+  portENTER_CRITICAL(&sFileAdmitLock);
+  for (FilePushAuth& a : sFilePushAuth) {
+    if (a.state == kPushAuthPending && a.transferId == w->transferId && memcmp(a.mac, w->mac, 6) == 0) {
+      a.state = espnowanswer::isOk(status) ? kPushAuthGranted : kPushAuthDenied;
+      a.status = status;
+      a.atMs = (uint32_t)millis();
+      break;
+    }
+  }
+  portEXIT_CRITICAL(&sFileAdmitLock);
+}
+
+// cmd_exec: the login check of a pushed file, then the sender's inbox cap.
+static void runFilePushAuth(void* arg) {
+  auto* w = static_cast<FilePushAuthWork*>(arg);
+  uint8_t status = espnowanswer::kRefused;
+  unsigned long retryMs = 0;
+  const char* const attemptPeer = credentialAttemptConsolePeer(SOURCE_ESPNOW);
+  CredentialCheck check = CredentialCheck::Invalid;
+  if (w->fits) {
+    check = checkCredentialAttempt(SOURCE_ESPNOW, attemptPeer, w->user, w->password, &retryMs);
+  } else if (!credentialAttemptAllowed(SOURCE_ESPNOW, attemptPeer, &retryMs)) {
+    check = CredentialCheck::LockedOut;
+  } else {
+    credentialAttemptRecord(SOURCE_ESPNOW, attemptPeer, w->user, false);
+  }
+  espnowcred::wipe(w->password, sizeof(w->password));
+  if (check == CredentialCheck::Valid) {
+    if (isGuestUser(String(w->user))) {
+      WARN_ESPNOWF("[V4_FILE] '%s' from %s refused: guest '%s' may not store files here", w->name,
+                   w->deviceName, LogSafeText(w->user).c_str());
+    } else {
+      const uint32_t need = (w->totalSize + 4095u) & ~4095u;
+      // Its files still arriving or being stored count too: they are not in the
+      // inbox yet, and a push sent right after FILE_END must not slip past the cap.
+      // Slots first, then the inbox: a file moving from its slot to the inbox
+      // in between is counted twice, never zero times.
+      const uint32_t inFlight = fileSlotsPeerFileBytes(w->mac);
+      const uint64_t held = (uint64_t)fileInboxHeldBytes(w->mac, kFilePushInboxCap) + inFlight;
+      if (held + need > kFilePushInboxCap) {
+        WARN_ESPNOWF("[V4_FILE] '%s' from %s refused: its inbox holds %lu KB, the limit for pushed files is %lu KB",
+                     w->name, w->deviceName, (unsigned long)(held / 1024u),
+                     (unsigned long)(kFilePushInboxCap / 1024u));
+        status = espnowanswer::kTooLarge;
+      } else {
+        INFO_ESPNOWF("[V4_FILE] '%s' from %s accepted (user=%s)", w->name, w->deviceName,
+                     LogSafeText(w->user).c_str());
+        status = espnowanswer::kOk;
+      }
+    }
+  } else if (check == CredentialCheck::LockedOut) {
+    if (credentialAttemptNoteRefusal(SOURCE_ESPNOW, attemptPeer)) {
+      BROADCAST_PRINTF("[ESP-NOW] File push login locked out (user '%s' from %s)",
+                       LogSafeText(w->user).c_str(), w->deviceName);
+    }
+  } else {
+    BROADCAST_PRINTF("[ESP-NOW] File push login failed for user '%s' from %s",
+                     LogSafeText(w->user).c_str(), w->deviceName);
+    systemEventPost(SYSEVT_LOGIN_FAIL, w->user, "espnow");
+  }
+  filePushAuthSettle(w, status);
+  espnowcred::wipe(w, sizeof(*w));
+  free(w);
+}
+
+// The login half of v4FileAdmit (espnow_task): the first FILE_START queues the
+// check and is answered busy, as are its copies until the check is done; then
+// the answer is the check's, used once.
+static bool v4FileAdmitPush(const V4RxCtx& ctx, const V4PayloadFileStart& fs, const char* name,
+                            const espnowcred::Credential& login, V4Verdict& out) {
+  const uint8_t* src = ctx.recv_info->src_addr;
+  if (fs.totalSize > kFilePushInboxCap) {
+    WARN_ESPNOWF("[V4_FILE] FILE_START from %s refused: '%s' is %lu bytes, a pushed file may be %lu KB",
+                 ctx.deviceName, name, (unsigned long)fs.totalSize, (unsigned long)(kFilePushInboxCap / 1024u));
+    out = ctx.refuseWith(espnowanswer::kTooLarge);
+    return false;
+  }
+  const uint32_t nameHash = v4FileNameHash(name);
+  const uint32_t now = (uint32_t)millis();
+  FilePushAuth* mine = nullptr;
+  FilePushAuth* spare = nullptr;
+  uint8_t decided = kPushAuthFree;
+  uint8_t status = espnowanswer::kBusy;
+  portENTER_CRITICAL(&sFileAdmitLock);
+  for (FilePushAuth& a : sFilePushAuth) {
+    const bool live = a.state != kPushAuthFree && (uint32_t)(now - a.atMs) < kFilePushAuthMs;
+    if (live && memcmp(a.mac, src, 6) == 0) { mine = &a; break; }
+    if (!live && !spare) spare = &a;
+  }
+  if (mine && mine->transferId == fs.transferId && mine->state != kPushAuthPending) {
+    decided = mine->state;
+    status = mine->status;
+    if (decided == kPushAuthGranted && (mine->totalSize != fs.totalSize || mine->nameHash != nameHash)) {
+      status = espnowanswer::kBadRequest;
+    }
+    mine->state = kPushAuthFree;  // used once
+  } else {
+    // A new check: in a free entry, or over this sender's answer for an
+    // earlier transfer it gave up. One check per sender runs at a time.
+    FilePushAuth* fresh = !mine ? spare : (mine->state != kPushAuthPending ? mine : nullptr);
+    if (fresh) {
+      memcpy(fresh->mac, src, 6);
+      fresh->state = kPushAuthPending;
+      fresh->status = espnowanswer::kBusy;
+      fresh->transferId = fs.transferId;
+      fresh->totalSize = fs.totalSize;
+      fresh->nameHash = nameHash;
+      fresh->atMs = now;
+      mine = fresh;
+      decided = kPushAuthPending;
+    }
+  }
+  portEXIT_CRITICAL(&sFileAdmitLock);
+
+  if (decided == kPushAuthGranted || decided == kPushAuthDenied) {
+    if (espnowanswer::isOk(status)) return true;
+    out = ctx.refuseWith(status);
+    return false;
+  }
+  if (decided == kPushAuthPending) {
+    auto* w = static_cast<FilePushAuthWork*>(ps_alloc(sizeof(FilePushAuthWork), AllocPref::PreferPsram,
+                                                      "espnow.file.pushauth"));
+    bool queued = false;
+    if (w) {
+      memset(w, 0, sizeof(*w));
+      memcpy(w->mac, src, 6);
+      w->transferId = fs.transferId;
+      w->totalSize = fs.totalSize;
+      strlcpy(w->deviceName, ctx.deviceName ? ctx.deviceName : "", sizeof(w->deviceName));
+      strlcpy(w->name, name, sizeof(w->name));
+      w->fits = espnowcred::copyField(login.user, login.userLen, w->user, sizeof(w->user)) &&
+                espnowcred::copyField(login.password, login.passwordLen, w->password, sizeof(w->password));
+      if (!w->fits) w->password[0] = '\0';
+      queued = submitDeferredToCmdExec(runFilePushAuth, w);
+      if (!queued) {
+        espnowcred::wipe(w, sizeof(*w));
+        free(w);
+      }
+    }
+    if (!queued) {
+      portENTER_CRITICAL(&sFileAdmitLock);
+      if (mine->state == kPushAuthPending && mine->transferId == fs.transferId) mine->state = kPushAuthFree;
+      portEXIT_CRITICAL(&sFileAdmitLock);
+    }
+  }
+  out = ctx.refuseWith(espnowanswer::kBusy);  // not remembered: the sender asks again
+  return false;
+}
+
+// Whether this FILE_START of an ordinary file may go on (see above). `login` is
+// the credential block after the name, or null.
+static bool v4FileAdmit(const V4RxCtx& ctx, const V4PayloadFileStart& fs, const char* name, uint16_t chunkCount,
+                        const espnowcred::Credential* login, V4Verdict& out) {
+  const uint8_t* src = ctx.recv_info->src_addr;
+  // Only a copy of a FILE_START already admitted, describing the same file in
+  // every field and still arriving, goes straight on to its slot. Any other use
+  // of a live id is refused: fileSlotsAllocate would supersede it, or open a
+  // second slot beside one being stored, without this file's own admission.
+  switch (fileSlotsMatchStart(src, fs.transferId, name, fs.totalSize, chunkCount, fs.chunkSize, fs.kind)) {
+    case FILE_SLOT_START_DUPLICATE:
+      return true;
+    case FILE_SLOT_START_BUSY:
+      out = ctx.refuseWith(espnowanswer::kBusy);
+      return false;
+    case FILE_SLOT_START_OTHER:
+      WARN_ESPNOWF("[V4_FILE] FILE_START from %s refused: transferId %lu is already in use for another file",
+                   ctx.deviceName, (unsigned long)fs.transferId);
+      out = ctx.refuseWith(espnowanswer::kBadRequest);
+      return false;
+    case FILE_SLOT_START_NONE:
+      break;
+  }
+  // A login makes it a push, under the push cap, even from the bond partner;
+  // without one the bond partner keeps the stream limit.
+  if (login) return v4FileAdmitPush(ctx, fs, name, *login, out);
+  if (isBondPeerMac(src) || fileExpectTake(src, name)) return true;
+  WARN_ESPNOWF("[V4_FILE] FILE_START from %s refused: '%s' came without a login for this device "
+               "and was not asked for", ctx.deviceName, name);
+  out = ctx.refuseWith(espnowanswer::kRefused);
+  return false;
+}
+
 static V4Verdict v4h_file_start(const V4RxCtx& ctx) {
   V4PayloadFileStart fs;
   ctx.read(fs);
@@ -7227,6 +7527,24 @@ static V4Verdict v4h_file_start(const V4RxCtx& ctx) {
   if (chunkCount > 0xFFFFu) {
     if (fs.totalSize > kFileSlotMaxStreamSize) return ctx.refuseWith(espnowanswer::kTooLarge);
     return ctx.refuseWith(espnowanswer::kBadRequest);
+  }
+  // After the name: nothing, or a push's login for this device (one kind 0
+  // credential block, System_ESPNow_CredentialCore.h).
+  const size_t loginLen = nameAvail - fs.nameLen;
+  espnowcred::Credential login = {};
+  if (loginLen) {
+    size_t used = 0;
+    const espnowcred::Parse parse = espnowcred::parseBlock(nameBytes + fs.nameLen, loginLen, login, used);
+    if (parse == espnowcred::Parse::UnknownKind) return ctx.refuseWith(espnowanswer::kUnsupported);
+    if (parse != espnowcred::Parse::Ok || used != loginLen || login.kind != espnowcred::kKindAccount ||
+        fs.kind != V4_FILE_KIND_FILE) {
+      WARN_ESPNOWF("[V4_FILE] FILE_START from %s refused: the login after the name is malformed", ctx.deviceName);
+      return ctx.refuseWith(espnowanswer::kBadRequest);
+    }
+  }
+  if (fs.kind == V4_FILE_KIND_FILE) {
+    V4Verdict refusal = ctx.accepted();
+    if (!v4FileAdmit(ctx, fs, name, (uint16_t)chunkCount, loginLen ? &login : nullptr, refusal)) return refusal;
   }
 
   const char* err = nullptr;
@@ -7427,8 +7745,8 @@ static V4Verdict v4h_file_data(const V4RxCtx& ctx) {
 }
 
 // cmd_exec finalize for a STREAMING receive (submitted by v4h_file_end). Drains any
-// buffers still in flight, closes the .part, renames it into the inbox, sends the
-// sender its FILE_RESULT (stored, or io_error), logs, and releases the slot — all
+// buffers still in flight, closes the .part, renames it into the inbox, logs,
+// releases the slot, then sends the sender its FILE_RESULT (stored, or io_error) — all
 // OFF espnow_task so the RX drain is never blocked on flash. arg = the
 // FileTransferSlot* (stable until released here; the slot is COMPLETING, so
 // nothing else touches it).
@@ -7473,12 +7791,18 @@ static void fileWriterFinalizeJob(void* arg) {
     }
 #endif
     if (gEspNow) gEspNow->fileTransfersReceived++;
-    v4_send_file_result(sndMac, transferId, espnowanswer::kOk, recvBytes);
   } else {
-    v4_send_file_result(sndMac, transferId, espnowanswer::kIoError, 0);
     logFileTransferEvent(sndMac, senderMacStr.c_str(), filename, MSG_FILE_RECV_FAILED);
   }
+  // Verdict remembered, slot freed, then FILE_RESULT: this job runs on cmd_exec,
+  // so a sender that got FILE_RESULT first could start its next file while the
+  // slot still held its one-file-per-sender place (no_slot). Remembered before
+  // the release so a FILE_END copy in between still gets this verdict.
+  const uint8_t  status = ok ? espnowanswer::kOk : espnowanswer::kIoError;
+  const uint32_t stored = ok ? recvBytes : 0;
+  fileSlotsRememberResult(sndMac, transferId, status, stored);
   fileSlotsRelease(slot);
+  v4_send_file_result(sndMac, transferId, status, stored);
 }
 
 // The work of a complete, CRC-checked small (RAM-path) file, after its
@@ -7598,7 +7922,10 @@ static void fileRamFinalize(FileTransferSlot* slot) {
               }
               int cmdCount = a["commands"].is<JsonArray>()
                              ? (int)a["commands"].as<JsonArray>().size() : 0;
-              BROADCAST_PRINTF("  [%s] %s @ %s (%d cmd%s)", enabled ? "ON " : "OFF", aname, schedStr.c_str(), cmdCount, cmdCount == 1 ? "" : "s");
+              // Peer-supplied text: cap it and mask control bytes before it reaches the console/log.
+              BROADCAST_PRINTF("  [%s] %s @ %s (%d cmd%s)", enabled ? "ON " : "OFF",
+                               LogSafeText(aname).c_str(), LogSafeText(schedStr).c_str(),
+                               cmdCount, cmdCount == 1 ? "" : "s");
               idx++;
             }
           } else {
@@ -9745,6 +10072,10 @@ static void v4_rx_ack(const esp_now_recv_info* recv_info, const EspNowV4Header* 
 
 static bool v4_try_handle_incoming(const esp_now_recv_info* recv_info, const uint8_t* data, int len) {
   if (!recv_info || !data || len < (int)sizeof(EspNowV4Header)) return false;
+  // One radio frame at most. The radio never gives more, but a relayed inner
+  // frame re-enters here from a reassembled RELAY_DATA (up to 4 KB); a session
+  // frame that long would be opened into the 218-byte plainBuf below.
+  if (len > (int)(sizeof(EspNowV4Header) + ESPNOW_V4_MAX_PAYLOAD)) return false;
   const EspNowV4Header* h = (const EspNowV4Header*)data;
   if (h->magic != (uint16_t)ESPNOW_V4_MAGIC) return false;
   if (h->ver != ESPNOW_V4_VERSION || h->headerLen != sizeof(EspNowV4Header)) {
@@ -10422,7 +10753,7 @@ static void v4_handle_cmd(const uint8_t* srcMac, const char* deviceName, uint32_
     } else {
       credentialAttemptRecord(SOURCE_ESPNOW, attemptPeer, username, false);
     }
-    memset(password, 0, sizeof(password));
+    sodium_memzero(password, sizeof(password));
     if (check == CredentialCheck::Valid) {
       authOk = true;
     } else if (check == CredentialCheck::LockedOut) {
@@ -10549,8 +10880,10 @@ static void v4_handle_cmd(const uint8_t* srcMac, const char* deviceName, uint32_
 // default via gSettings.espnowCaptureSkipHeartbeats. A reasonable session
 // capture stays well under the 16 MB per-file cap even over several hours.
 // UP-13: a file is followed by capture-<bootTs>-part<k>.log, and one boot's
-// capture stops at 256 MB (16 parts), so a capture left on cannot fill the
+// capture stops at 64 MB (4 parts), so a capture left on cannot fill the
 // card; turning the setting off and on does not restart it before a reboot.
+// Received frames are written only from paired peers: anyone in radio range
+// can send V4-magic frames, and they reach this before any check.
 //
 // Called from the recv callback (onEspNowRawRecv) and each esp_now_send path.
 
@@ -10586,7 +10919,7 @@ static size_t sEspNowCaptureTotal   = 0;   // bytes this boot, all parts
 static int    sEspNowCapturePart    = 0;
 static bool   sEspNowCaptureFull    = false;  // the boot's budget is spent
 static constexpr size_t kEspNowCaptureMaxBytes = 16 * 1024 * 1024;  // 16 MB per file
-static constexpr size_t kEspNowCaptureMaxTotalBytes = 256u * 1024u * 1024u;  // per boot
+static constexpr size_t kEspNowCaptureMaxTotalBytes = 64u * 1024u * 1024u;  // per boot
 static bool   sEspNowCaptureMkdirTried = false;
 
 static bool ensureCaptureFile(time_t now) {
@@ -10630,6 +10963,7 @@ static void captureEspNowFrame(const char* direction, const uint8_t* peerMac,
   // value) which never matched a live ver=4 frame, so capture silently wrote
   // nothing. Tracking ESPNOW_V4_VERSION keeps it correct across future bumps.
   if (h->magic != (uint16_t)ESPNOW_V4_MAGIC || h->ver != ESPNOW_V4_VERSION) return;
+  if (strcmp(direction, "RX") == 0 && (!peerMac || !espnowIsRegistryPeer(peerMac))) return;
 
   // Heartbeat filter (HEARTBEAT / BOND_HEARTBEAT dominate volume).
   if (gSettings.espnowCaptureSkipHeartbeats &&
@@ -16152,6 +16486,46 @@ static bool initEspNow() {
     return false;
   }
 
+  // The channel-parking soft AP (kept only to hold the mesh channel while the
+  // STA is idle) comes up with the driver default: open, visible, connectable.
+  // Close that window right after the mode change: hidden, no stations, and a
+  // random never-stored WPA2 key. espnowApplyChannel later sets its channel and
+  // keeps these fields (read-modify-write).
+  {
+    wifi_config_t ap_config;
+    memset(&ap_config, 0, sizeof(ap_config));
+    const esp_err_t getApErr = esp_wifi_get_config(WIFI_IF_AP, &ap_config);
+    if (getApErr != ESP_OK) {
+      snprintf(gLastInitErrorReason, sizeof(gLastInitErrorReason),
+               "failed to read channel-parking AP config (%s)",
+               esp_err_to_name(getApErr));
+      broadcastOutput("[ESP-NOW] Cannot start: channel-parking AP is unavailable");
+      return false;
+    }
+    ap_config.ap.ssid_hidden = 1;       // Hide SSID from scan results
+    ap_config.ap.max_connection = 0;     // Reject all STA connections
+    uint8_t rnd[32];
+    esp_fill_random(rnd, sizeof(rnd));
+    static const char kHex[] = "0123456789abcdef";
+    char* pw = (char*)ap_config.ap.password;  // 64 bytes: 63 hex chars + NUL
+    for (size_t i = 0; i < 63; ++i) {
+      const uint8_t b = rnd[i / 2];
+      pw[i] = kHex[(i & 1) ? (b & 0x0F) : (b >> 4)];
+    }
+    pw[63] = '\0';
+    sodium_memzero(rnd, sizeof(rnd));
+    ap_config.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    const esp_err_t setApErr = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
+    sodium_memzero(&ap_config, sizeof(ap_config));
+    if (setApErr != ESP_OK) {
+      snprintf(gLastInitErrorReason, sizeof(gLastInitErrorReason),
+               "failed to configure channel-parking AP (%s)",
+               esp_err_to_name(setApErr));
+      broadcastOutput("[ESP-NOW] Cannot start: channel-parking AP configuration failed");
+      return false;
+    }
+  }
+
   uint8_t radioSelfMac[6] = {};
   const esp_err_t selfMacErr = esp_wifi_get_mac(WIFI_IF_STA, radioSelfMac);
   if (selfMacErr != ESP_OK) {
@@ -16201,34 +16575,6 @@ static bool initEspNow() {
   // channel (gSettings.espnowChannel), a worker's master channel, or the
   // derived fallback. See espnowComputeChannel.
   uint8_t effectiveChannel = espnowComputeChannel();
-
-  // Hide the channel-parking soft AP so it doesn't broadcast an SSID
-  // (ESP_XXXXXX) in WiFi scans. AP mode is not required by ESP-NOW itself;
-  // this project keeps it solely to hold the effective mesh channel while the
-  // STA is not associated.
-  {
-    wifi_config_t ap_config;
-    memset(&ap_config, 0, sizeof(ap_config));
-    const esp_err_t getApErr = esp_wifi_get_config(WIFI_IF_AP, &ap_config);
-    if (getApErr != ESP_OK) {
-      snprintf(gLastInitErrorReason, sizeof(gLastInitErrorReason),
-               "failed to read channel-parking AP config (%s)",
-               esp_err_to_name(getApErr));
-      broadcastOutput("[ESP-NOW] Cannot start: channel-parking AP is unavailable");
-      return false;
-    }
-    ap_config.ap.ssid_hidden = 1;       // Hide SSID from scan results
-    ap_config.ap.max_connection = 0;     // Reject all STA connections
-    ap_config.ap.channel = effectiveChannel;  // park radio here when STA offline
-    const esp_err_t setApErr = esp_wifi_set_config(WIFI_IF_AP, &ap_config);
-    if (setApErr != ESP_OK) {
-      snprintf(gLastInitErrorReason, sizeof(gLastInitErrorReason),
-               "failed to configure channel-parking AP (%s)",
-               esp_err_to_name(setApErr));
-      broadcastOutput("[ESP-NOW] Cannot start: channel-parking AP configuration failed");
-      return false;
-    }
-  }
 
   // Set gEspNow->channel and pin the radio when the STA is offline (no-op while
   // joined — the AP owns the channel). Peers are added with channel 0 so they
@@ -21794,7 +22140,8 @@ static const char* v4FileStatusWhy(uint8_t status) {
   return w ? w : "refused by the receiver";
 }
 
-FileSendOutcome sendFileToMacResult(const uint8_t* mac, const String& localPath, uint8_t kind) {
+FileSendOutcome sendFileToMacResult(const uint8_t* mac, const String& localPath, uint8_t kind,
+                                    const char* recvUser, const char* recvPassword) {
   auto failed = [](uint8_t status, const char* why) {
     return FileSendOutcome{FileSendResult::Failed, status, 0, why};
   };
@@ -21911,6 +22258,7 @@ FileSendOutcome sendFileToMacResult(const uint8_t* mac, const String& localPath,
                  localPath.c_str(), (unsigned)nameLen);
     return failed(espnowanswer::kTooLarge, "the file name is too long");
   }
+  const bool withLogin = recvUser != nullptr;
 
   const uint32_t totalChunks = fileSize > 0 ? (fileSize + chunkSize - 1) / chunkSize : 0;
   const uint32_t transferId = v4FileNewTransferId();
@@ -21922,8 +22270,13 @@ FileSendOutcome sendFileToMacResult(const uint8_t* mac, const String& localPath,
   FileSendActiveGuard sendGuard(mac, transferId);
 
   // FILE_START, waited for (about 600 ms direct, 2.25 s routed): a refusal or
-  // no answer ends the send at once, before a single chunk is spent.
+  // no answer ends the send at once, before a single chunk is spent. A push
+  // carries the receiver's login after the name; the receiver answers busy
+  // while it checks it, and FILE_START is sent again for up to 15 s.
   uint8_t startPayload[ESPNOW_V4_MAX_PLAINTEXT] = {};
+  espnowcred::WipeOnExit startPayloadWipe;   // it may hold the password: cleared at every return
+  startPayloadWipe.p[0] = startPayload; startPayloadWipe.n[0] = sizeof(startPayload);
+  size_t startLen = sizeof(V4PayloadFileStart) + nameLen;
   {
     V4PayloadFileStart fs = {};
     fs.transferId = transferId;
@@ -21934,14 +22287,42 @@ FileSendOutcome sendFileToMacResult(const uint8_t* mac, const String& localPath,
     memcpy(startPayload, &fs, sizeof(fs));
     memcpy(startPayload + sizeof(fs), filename.c_str(), nameLen);
   }
-  const V4SendResult startResult =
-      fileSendAcked(ESPNOW_V4_TYPE_FILE_START, startPayload, (uint16_t)(sizeof(V4PayloadFileStart) + nameLen));
+  if (withLogin) {
+    const char* pw = recvPassword ? recvPassword : "";
+    const size_t n = espnowcred::packBlock(startPayload + startLen, frameCap - startLen, espnowcred::kKindAccount,
+                                           reinterpret_cast<const uint8_t*>(recvUser), strlen(recvUser),
+                                           reinterpret_cast<const uint8_t*>(pw), strlen(pw));
+    if (n == 0) {
+      closeFile();
+      return failed(espnowanswer::kTooLarge, "the file name, user name and password do not fit one FILE_START");
+    }
+    startLen += n;
+  }
+  static constexpr uint32_t kFileStartLoginWaitMs = 15000;
+  const uint32_t startBeganMs = (uint32_t)millis();
+  V4SendResult startResult = fileSendAcked(ESPNOW_V4_TYPE_FILE_START, startPayload, (uint16_t)startLen);
+  while (withLogin && startResult.outcome == V4SendOutcome::Refused && startResult.status == espnowanswer::kBusy &&
+         (uint32_t)((uint32_t)millis() - startBeganMs) < kFileStartLoginWaitMs) {
+    vTaskDelay(pdMS_TO_TICKS(250));
+    startResult = fileSendAcked(ESPNOW_V4_TYPE_FILE_START, startPayload, (uint16_t)startLen);
+  }
   if (startResult.outcome != V4SendOutcome::Delivered) {
     closeFile();
     if (startResult.outcome == V4SendOutcome::Refused) {
+      const char* why = v4FileStatusWhy(startResult.status);
+      if (startResult.status == espnowanswer::kRefused && kind == kEspNowFileKindFile) {
+        why = withLogin ? "the receiver refused the login (wrong user name or password, locked out, or a guest account)"
+                        : "the receiver takes a file only with its user name and password";
+      } else if (startResult.status == espnowanswer::kTooLarge && withLogin) {
+        why = "too large (a pushed file may be 1 MB and its name 63 bytes; the receiver keeps at most 1 MB per sender)";
+      } else if (startResult.status == espnowanswer::kBusy && withLogin) {
+        // The login check runs on the receiver's cmd_exec: a long job there (or
+        // its own push to us, waiting here on ours) keeps it from running.
+        why = "the receiver is busy and did not check the login within 15 s; try again";
+      }
       WARN_ESPNOWF("[V4_FILE_TX] %s refused by %s at FILE_START: %s", filename.c_str(),
-                   macToDisplayStr(mac).c_str(), v4FileStatusWhy(startResult.status));
-      return failed(startResult.status, v4FileStatusWhy(startResult.status));
+                   macToDisplayStr(mac).c_str(), why);
+      return failed(startResult.status, why);
     }
     if (startResult.outcome == V4SendOutcome::NoAnswer) {
       // The receiver may have taken it and only the ACK was lost: free that
@@ -22211,11 +22592,18 @@ const char* cmd_espnow_sendfile(const String& argsInput) {
   }
 
   CommandArgs a(argsInput);
-  if (!a.hasMinArgs(2)) return "Error: invalid arguments — Usage: espnowsendfile <name_or_mac> \"<filepath>\"";
-
+  // <target> <target-user> <target-pass> "<path>": a push, with an account on
+  // the receiver. <target> "<path>": no login, which the receiver takes only
+  // when it asked for the file (espnowfetch) or from the bond partner.
+  if (a.count() != 2 && a.count() != 4) {
+    return "Error: invalid arguments — Usage: espnowsendfile <name_or_mac> <target-user> <target-pass> \"<filepath>\"";
+  }
+  const bool withLogin = a.count() == 4;
   String target = a.arg(0);
+  String recvUser = withLogin ? a.arg(1) : String();
+  String recvPassword = withLogin ? a.arg(2) : String();
   String filepath;
-  const char* qerr = requireQuotedToken(a, 1, filepath);
+  const char* qerr = requireQuotedToken(a, withLogin ? 3 : 1, filepath);
   if (qerr) return qerr;
 
   uint8_t mac[6];
@@ -22280,6 +22668,13 @@ const char* cmd_espnow_sendfile(const String& argsInput) {
              (unsigned long)(kFileSlotMaxStreamSize / (1024UL * 1024UL)));
     return sendfileBuffer;
   }
+  // The receiver keeps at most this much pushed by one sender (v4FileAdmitPush).
+  if (withLogin && fileSize > kFilePushInboxCap) {
+    snprintf(sendfileBuffer, sizeof(sendfileBuffer),
+             "Error: '%s' is %lu bytes — a pushed file may be %lu KB; fetch larger files from the other device with espnowfetch",
+             filename.c_str(), (unsigned long)fileSize, (unsigned long)(kFilePushInboxCap / 1024u));
+    return sendfileBuffer;
+  }
 
   BROADCAST_PRINTF("[ESP-NOW] Sending file to %s: %s (%lu bytes)", deviceName.c_str(), filename.c_str(), (unsigned long)fileSize);
 
@@ -22287,7 +22682,9 @@ const char* cmd_espnow_sendfile(const String& argsInput) {
   // One answer per send (1.0 step 7): the receiver's FILE_RESULT decides it.
   // The reply starts with its word — "Stored", "Unknown" or "Error:" — which
   // the web device card and a remote espnowfetch read.
-  const FileSendOutcome out = sendFileToMacResult(mac, filepath);
+  const FileSendOutcome out = withLogin
+      ? sendFileToMacResult(mac, filepath, kEspNowFileKindFile, recvUser.c_str(), recvPassword.c_str())
+      : sendFileToMacResult(mac, filepath);
   if (out.result == FileSendResult::NoSession) {
     // Nothing was sent. Also what a remote espnowfetch gets back as its result.
     snprintf(sendfileBuffer, sizeof(sendfileBuffer), ESPNOW_NO_SESSION_REPLY_FMT, deviceName.c_str());
@@ -22871,7 +23268,7 @@ const char* cmd_espnow_browse(const String& argsInput) {
 
   String target = a.arg(base);
   String username = a.arg(base + 1);
-  String password = a.arg(base + 2);
+  const String& password = a.arg(base + 2);  // no copy: `a` wipes the line
   String path = "/";
   const int pathIdx = base + 3;   // optional
   if (a.count() > pathIdx + 1) {
@@ -22976,7 +23373,7 @@ const char* cmd_espnow_fetch(const String& argsInput) {
 
   String target = a.arg(base);
   String username = a.arg(base + 1);
-  String password = a.arg(base + 2);
+  const String& password = a.arg(base + 2);  // no copy: `a` wipes the line
   String path;
   const char* qerr = requireQuotedToken(a, base + 3, path);
   if (qerr) return espnowAckErr(wantJson, qerr, "{\"schema\":1,\"ok\":false,\"error\":\"bad path arg\"}");
@@ -23015,6 +23412,13 @@ const char* cmd_espnow_fetch(const String& argsInput) {
       BROADCAST_PRINTF("[ESP-NOW][mesh] fetch send rejected: no peer entry MAC=%s", macToDisplayStr(targetMac).c_str());
       return espnowAckErr(wantJson, "Error: Rejected (mesh): destination not in ESP-NOW peer table.", "{\"schema\":1,\"ok\":false,\"error\":\"no peer entry\"}");
     }
+  }
+
+  // The file comes back as a push without a login for this device: it is
+  // taken because this device asked for it (v4FileAdmit).
+  {
+    const int slash = path.lastIndexOf('/');
+    fileExpectFrom(targetMac, slash >= 0 ? path.c_str() + slash + 1 : path.c_str());
   }
 
   // Step 3b: route through clerk (JOB_AEAD_SMART). Same semantics as the
@@ -23099,7 +23503,7 @@ const char* cmd_espnow_remote(const String& argsInput) {
 
   String target = a.arg(base);
   String username = a.arg(base + 1);
-  String password = a.arg(base + 2);
+  const String& password = a.arg(base + 2);  // no copy: `a` wipes the line
   String command = a.remaining(base + 2);   // sent as typed: every word of it is the peer's
   const String safeCommand = redactCmdForAudit(command);
 
@@ -25123,7 +25527,7 @@ extern const CommandEntry espNowCommands[] = {
   // ---- ESP-NOW Communication ----
   { "espnowsend", "Send message to one peer, relayed over multiple hops if it is out of radio range: 'espnowsend [json] <name_or_mac> <message>'. Requires ESP-NOW encryption enabled. (async send; delivery only, no reply)", false, cmd_espnow_send, "Usage: espnowsend [json] <name_or_mac> <message>\n       Requires ESP-NOW encryption (set a mesh passphrase first); plaintext send was removed.\n       Leading 'json' flag returns {schema,ok,msgId} for delivery-status polling (\"queued\":true while it waits).\n       Returns OK when sent, or queued until the session with the peer opens (sent then, or failed after 5 s; up to 4 wait per peer); one-way message, no result comes back.\n       Out-of-range peers are reached via relays when a route exists ('espnowmeshroutes');\n       a relayed message is split at ~146 chars per piece instead of ~200." },
   { "espnowbroadcast", "Broadcast message: 'espnowbroadcast <message>'. (async send; delivery only, no reply)", false, cmd_espnow_broadcast, "Usage: espnowbroadcast <message>   (single frame, <= 202 bytes while any enabled mesh has a passphrase, 218 otherwise; longer text is refused)\n       Fails when the frame reached no peer. There is no per-device delivery count and no per-device reply." },
-  { "espnowsendfile", "Send file: 'espnowsendfile <name_or_mac> \"<filepath>\"'. Works direct or through an ESP-NOW mesh route; routed data is sent one ACKed chunk at a time. Waits for the receiver's answer: Stored, Error (not stored, with the reason) or Unknown.", true, cmd_espnow_sendfile, "Usage: espnowsendfile <name_or_mac> \"<filepath>\"\n       Blocks until the receiver answers (up to about 10 s after the last chunk). 'Stored' means the receiver checked the file's CRC and renamed it into its /espnow/received/<sender>/ inbox; 'Error: ... not stored' names the reason (refused, no slot, too large, incomplete, crc_mismatch, io_error, ...); 'Unknown' means no answer came, so check the inbox before sending again. File names over 96 bytes (63 on a LittleFS inbox) are refused, never cut." },
+  { "espnowsendfile", "Send file; user/pass are an account ON THE RECEIVER: 'espnowsendfile <name_or_mac> <target-user> <target-pass> \"<filepath>\"'. Works direct or through an ESP-NOW mesh route; routed data is sent one ACKed chunk at a time. Waits for the receiver's answer: Stored, Error (not stored, with the reason) or Unknown.", true, cmd_espnow_sendfile, "Usage: espnowsendfile <name_or_mac> <target-user> <target-pass> \"<filepath>\"\n       The receiver checks the login (any account but a guest) and takes up to 1 MB of pushed files per sender: a file over 1 MB, or one that would take this device's inbox there over 1 MB, is refused. Without the user and password the receiver takes the file only when it asked for it (espnowfetch) or from its bond partner.\n       Blocks until the receiver answers (up to about 10 s after the last chunk). 'Stored' means the receiver checked the file's CRC and renamed it into its /espnow/received/<sender>/ inbox; 'Error: ... not stored' names the reason (refused, no slot, too large, incomplete, crc_mismatch, io_error, ...); 'Unknown' means no answer came, so check the inbox before sending again. File names over 96 bytes (63 on a LittleFS inbox) are refused, never cut." },
   { "espnowbrowse", "Browse a peer's files; user/pass are an account ON THE TARGET: 'espnowbrowse [json] <target> <target-user> <target-pass> [\"path\"]'. (async - result via espnowmessages json)", true, cmd_espnow_browse, "Usage: espnowbrowse [json] <target> <target-user> <target-pass> [\"path\"]\n       Credentials are verified ON THE TARGET device, not this one.\n       Returns OK on delivery; the remote listing arrives later - read with 'espnowmessages json' (match the reqId)." },
   { "espnowfetch", "Fetch a file from a peer; user/pass are an account ON THE TARGET: 'espnowfetch [json] <target> <target-user> <target-pass> \"<path>\"'. (async - status via espnowmessages json; file saved on this device)", true, cmd_espnow_fetch, "Usage: espnowfetch [json] <target> <target-user> <target-pass> \"<path>\"\n       Credentials are verified ON THE TARGET device, not this one.\n       Returns OK on delivery; status lands in 'espnowmessages json'; the fetched file is written to this device's filesystem." },
   { "espnowremote", "Execute a command on a peer: 'espnowremote [json] <target> <target-user> <target-pass> <cmd>'. user/pass are an account ON THE TARGET (verified there), not this device. (async - result via espnowmessages json)", true, cmd_espnow_remote, "Usage: espnowremote [json] <target> <target-user> <target-pass> <command>\n       <target-user>/<target-pass> are credentials ON THE TARGET device, not this one.\n       Async: returns a reqId once sent; its one result (the output, or Busy, Refused, No answer, or No result after 30 s) arrives later in 'espnowmessages json 0 <target-mac>' (match the reqId)." },

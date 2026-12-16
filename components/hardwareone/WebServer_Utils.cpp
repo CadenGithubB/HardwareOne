@@ -17,8 +17,12 @@
 #include "System_HttpsCertPaths.h"  // HW1_HTTPS_CERT_PATH, HW1_HTTPS_KEY_PATH
 #include "System_I2C.h"             // the IMU's device names for the pages
 #include <lwip/sockets.h>
+#include "http_parser.h"     // webRequestPath: the path httpd routes on
 #include <esp_random.h>
 #include <memory>
+#include <mbedtls/platform_util.h>  // mbedtls_platform_zeroize: request bodies
+#include <mbedtls/pk.h>             // the HTTPS key-matches-certificate check
+#include <mbedtls/x509_crt.h>
 
 // ============================================================================
 // Web Mirror Buffer Implementation
@@ -371,6 +375,12 @@ WebBodyStatus webRecvRequestBody(httpd_req_t* req, char* buf, size_t bufSize, si
   return WebBodyStatus::Ok;
 }
 
+void WebBodyDeleter::operator()(char* p) const {
+  if (!p) return;
+  mbedtls_platform_zeroize(p, size);
+  free(p);
+}
+
 // Receive a complete request body into a bounded PSRAM-preferred buffer.
 WebBodyBuffer webReadRequestBody(httpd_req_t* req, size_t maxLen, const char* allocTag) {
   WebBodyBuffer body;
@@ -390,7 +400,7 @@ WebBodyBuffer webReadRequestBody(httpd_req_t* req, size_t maxLen, const char* al
     body.status = WebBodyStatus::NoMemory;
     return body;
   }
-  body.data.reset(raw);
+  body.data = std::unique_ptr<char, WebBodyDeleter>(raw, WebBodyDeleter{contentLen + 1});
   body.status = webRecvRequestBody(req, raw, contentLen + 1, &body.len);
   if (body.status != WebBodyStatus::Ok) {
     body.data.reset();
@@ -467,23 +477,81 @@ esp_err_t sendJsonError(httpd_req_t* req, const String& message) {
 const char* const kHttpsCertPath = HW1_HTTPS_CERT_PATH;
 const char* const kHttpsKeyPath  = HW1_HTTPS_KEY_PATH;
 
+// mbedTLS blinds the private-key operations of the pair check with this.
+static int webPkCheckRng(void*, unsigned char* out, size_t len) {
+  esp_fill_random(out, len);
+  return 0;
+}
+
+// True when keyPem is the private half of certPem's public key.
+// httpd_ssl_start accepts a mismatched pair and then every handshake fails, so
+// the server would run an HTTPS no browser can reach (TLS audit C-17).
+static bool webHttpsKeyMatchesCert(const String& certPem, const String& keyPem) {
+  // Contexts in PSRAM, as cmd_certgen does, not on the caller's stack.
+  mbedtls_x509_crt* crt = (mbedtls_x509_crt*)ps_alloc(sizeof(mbedtls_x509_crt), AllocPref::PreferPsram, "https.check.crt");
+  mbedtls_pk_context* key = (mbedtls_pk_context*)ps_alloc(sizeof(mbedtls_pk_context), AllocPref::PreferPsram, "https.check.key");
+  if (!crt || !key) {
+    free(crt);
+    free(key);
+    // Unchecked, as before the check existed: httpd_ssl_start still decides.
+    WARN_WEBF("HTTPS key/certificate check skipped: no memory for it");
+    return true;
+  }
+  mbedtls_x509_crt_init(crt);
+  mbedtls_pk_init(key);
+  const char* problem = nullptr;
+  int ret = mbedtls_x509_crt_parse(crt, (const unsigned char*)certPem.c_str(), certPem.length() + 1);
+  if (ret != 0) {
+    problem = "the certificate does not parse";
+  } else if ((ret = mbedtls_pk_parse_key(key, (const unsigned char*)keyPem.c_str(), keyPem.length() + 1,
+                                         nullptr, 0, webPkCheckRng, nullptr)) != 0) {
+    problem = "the private key does not parse";
+  } else if ((ret = mbedtls_pk_check_pair(&crt->pk, key, webPkCheckRng, nullptr)) != 0) {
+    problem = "the private key does not match the certificate";
+  }
+  mbedtls_pk_free(key);
+  mbedtls_x509_crt_free(crt);
+  free(key);
+  free(crt);
+  if (!problem) return true;
+  char line[160];
+  snprintf(line, sizeof(line), "WARNING: HTTPS certificate refused: %s (mbedTLS -0x%04X). Run certgen for a new pair.",
+           problem, (unsigned)-ret);
+  broadcastOutput(line);
+  return false;
+}
+
 bool webLoadHttpsCertPair(String& certOut, String& keyOut, const char* reason) {
   certOut = "";
-  keyOut = "";
+  secureClearString(keyOut);
   const AuthContext auth = VFS::systemAuth(VFS::Scopes::CERTS, reason);
   if (!VFS::existsGuarded(kHttpsCertPath, auth) || !VFS::existsGuarded(kHttpsKeyPath, auth)) return false;
-  FsLockGuard fsGuard(reason);
-  File certFile = VFS::openGuarded(kHttpsCertPath, "r", auth);
-  File keyFile  = VFS::openGuarded(kHttpsKeyPath, "r", auth);
-  if (certFile && keyFile) {
-    certOut = certFile.readString();
-    keyOut  = keyFile.readString();
+  {
+    FsLockGuard fsGuard(reason);
+    File certFile = VFS::openGuarded(kHttpsCertPath, "r", auth);
+    File keyFile  = VFS::openGuarded(kHttpsKeyPath, "r", auth);
+    if (certFile && keyFile) {
+      certOut = certFile.readString();
+      // Not readString() for the key: it reallocs per byte and leaves key
+      // prefixes in freed heap. One sized read, wiped after the single copy.
+      const size_t keySize = keyFile.size();
+      if (keySize > 0 && keySize <= 16384) {
+        char* keyBuf = (char*)ps_alloc(keySize, AllocPref::PreferPsram, "https.key.read");
+        if (keyBuf) {
+          const size_t got = keyFile.read((uint8_t*)keyBuf, keySize);
+          if (got == keySize) keyOut.concat(keyBuf, (unsigned int)got);
+          mbedtls_platform_zeroize(keyBuf, keySize);
+          free(keyBuf);
+        }
+      }
+    }
+    if (certFile) certFile.close();
+    if (keyFile) keyFile.close();
   }
-  if (certFile) certFile.close();
-  if (keyFile) keyFile.close();
-  if (certOut.length() > 0 && keyOut.length() > 0) return true;
+  // The pair check runs after the filesystem lock is released.
+  if (certOut.length() > 0 && keyOut.length() > 0 && webHttpsKeyMatchesCert(certOut, keyOut)) return true;
   certOut = "";
-  keyOut = "";
+  secureClearString(keyOut);
   return false;
 }
 #endif
@@ -517,7 +585,7 @@ static void webGuestSendPrivate(httpd_req_t* req) {
 }
 
 // A read only an administrator may make, refused for a user.
-static void webSendAdminRequired(httpd_req_t* req) {
+void webSendAdminRequired(httpd_req_t* req) {
   httpd_resp_set_status(req, "403 Forbidden");
   httpd_resp_set_type(req, "application/json");
   httpd_resp_sendstr(req,
@@ -531,9 +599,15 @@ static void webSendAdminRequired(httpd_req_t* req) {
 // (espnowremote, espnowbrowse, espnowfetch, room and tag commands), which are
 // admin commands. The command that reads the same history (espnowmessages) is
 // an admin row too.
+//
+// /api/cli/logs is the one shared CLI mirror: every account's command lines
+// and web replies, serial command lines and the login lines. It has no
+// per-account view, so only an administrator may read it. Other accounts see
+// their own replies, which /api/cli returns directly.
 static bool webApiAdminOnly(const char* path) {
   static const char* const kAdminOnly[] = {
     "/api/espnow/messages",
+    "/api/cli/logs",
   };
   for (const char* admin : kAdminOnly) {
     if (strcmp(path, admin) == 0) return true;
@@ -559,17 +633,28 @@ static bool webGuestApiPrivate(const char* path) {
   return false;
 }
 
-// The request path without its query string, cut to fit `out`.
-// httpd_req_t::uri is a fixed-size char array, never NULL, so no null-guard
-// (a ternary here trips -Werror=address).
-static void webRequestPath(const httpd_req_t* req, char* out, size_t outSize) {
+// The path httpd routed this request on: req->uri parsed the way
+// httpd_uri.c parses it (http_parser_parse_url, UF_PATH). The raw req->uri
+// is the request-target as sent, so a fragment ("/api/cli/logs#x") or the
+// absolute form ("http://host/api/cli/logs") reaches the same handler while
+// a raw prefix or exact compare misses it. False (the caller refuses) when
+// the target does not parse, has no path, or the path does not fit `out`.
+// httpd_req_t::uri is a fixed-size char array, never NULL.
+static bool webRequestPath(const httpd_req_t* req, char* out, size_t outSize) {
+  if (outSize == 0) return false;
+  out[0] = '\0';
   const char* uri = req->uri;
-  size_t n = 0;
-  while (uri[n] && uri[n] != '?' && n + 1 < outSize) {
-    out[n] = uri[n];
-    n++;
+  struct http_parser_url url;
+  http_parser_url_init(&url);
+  if (http_parser_parse_url(uri, strlen(uri), req->method == HTTP_CONNECT, &url) != 0) {
+    return false;
   }
-  out[n] = '\0';
+  if (!(url.field_set & (1 << UF_PATH))) return false;
+  const size_t len = url.field_data[UF_PATH].len;
+  if (len + 1 > outSize) return false;
+  memcpy(out, uri + url.field_data[UF_PATH].off, len);
+  out[len] = '\0';
+  return true;
 }
 
 // Surface-level status / list APIs guests may poll. Not files, camera
@@ -663,7 +748,10 @@ bool webGuestAccessAllowed(httpd_req_t* req, const AuthContext& ctx) {
     return false;
   }
   char path[128];
-  webRequestPath(req, path, sizeof(path));
+  if (!webRequestPath(req, path, sizeof(path))) {
+    webGuestSendForbidden(req);
+    return false;
+  }
   if (!guestRole) {
     // A user or an administrator: only the admin-only reads are checked
     // (isAdminUser reads the roster, so only for those paths).
@@ -828,7 +916,20 @@ String generateNavigation(const String& activePage, const String& username, cons
   if (username.length() == 0) {
     nav += "<a href=\"/login\" class=\"login-btn\">Login</a>";
   } else {
-    nav += "<div class=\"username\">" + username + "</div>";
+    nav += "<div class=\"username\">";
+    // A restored roster is the one source of a name outside the allowlist.
+    for (size_t i = 0; i < username.length(); ++i) {
+      const char c = username[i];
+      switch (c) {
+        case '&': nav += "&amp;"; break;
+        case '<': nav += "&lt;"; break;
+        case '>': nav += "&gt;"; break;
+        case '"': nav += "&quot;"; break;
+        case '\'': nav += "&#39;"; break;
+        default: nav += c; break;
+      }
+    }
+    nav += "</div>";
     nav += "<button type=\"button\" class=\"menu-item\" id=\"theme-toggle-icon\" onclick=\"(function(){var t=document.documentElement.dataset.theme||'light';var n=(t==='dark')?'light':'dark';if(window.hw&&window.hw.applyTheme){window.hw.applyTheme(n);window.hw.saveThemePref(n)}else{document.documentElement.dataset.theme=n}})()\" style=\"padding:0.4rem 0.8rem;min-width:auto;font-size:1.2rem;\">"; nav += (initialTheme && strcmp(initialTheme, "dark") == 0) ? "\U0001F319" : "\u2600\uFE0F"; nav += "</button>";
     nav += "<a href=\"/logout\" class=\"logout-btn\">Logout</a>";
   }
@@ -935,6 +1036,14 @@ void streamBeginHtml(httpd_req_t* req,
                      const String& activePage) {
   if (!req) return;
   httpd_resp_set_type(req, "text/html");
+  // httpd keeps the pointers until the send: literals only. same-origin, not
+  // no-referrer: a no-referrer POST carries Origin: null.
+  httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
+  httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+  httpd_resp_set_hdr(req, "Referrer-Policy", "same-origin");
+  // No includeSubDomains or preload: other hosts under the device's name may be plain HTTP.
+  // One day: a long max-age would lock browsers out after 'httpsenabled 0'.
+  if (gServerIsHttps) httpd_resp_set_hdr(req, "Strict-Transport-Security", "max-age=86400");
 
   // "system" can't be resolved without the client's OS setting, so paint light
   // and let hw.initTheme() (streamed below) correct it once the page loads.
@@ -1013,10 +1122,13 @@ void streamBeginHtml(httpd_req_t* req,
       s += "};window.__hwRank=";
       s += rank;
       s += ";window.__hwUser={username:";
-      // Minimal JSON string escape for username
+      // JS string escape for username; '<' as a unicode escape so "</script>"
+      // cannot close the tag, control characters dropped.
       s += "\"";
       for (size_t i = 0; i < username.length(); ++i) {
         char c = username[i];
+        if ((unsigned char)c < 0x20 || c == 0x7f) continue;
+        if (c == '<') { s += "\\u003c"; continue; }
         if (c == '"' || c == '\\') s += '\\';
         s += c;
       }

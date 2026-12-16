@@ -441,7 +441,7 @@ struct Settings {
       mqttAutoStart(false),
       mqttHost(""),
       mqttPort(1883),
-      mqttTlsMode(0),  // 0=None, 1=TLS (no verify), 2=TLS+Verify
+      mqttTlsMode(0),  // 0=None, 2=TLS+Verify (no mode 1: TLS always verifies)
       mqttCaCertPath("/system/certs/mqtt_ca.crt"),
       mqttSubscribeExternal(false),
       mqttSubscribeTopics(""),
@@ -758,9 +758,10 @@ struct Settings {
   // ESP-NOW settings
   bool espnowmesh;
   bool espnowUserSyncEnabled;          // Enable user credential sync across devices (default: false, admin-only)
-  // Capture incoming + outgoing ESP-NOW frames to /sd/espnow/capture-*.log when
-  // SD is mounted. Encrypted payloads are stored as-is (base64). Heartbeats
-  // dominate volume, so an optional sub-filter can skip them.
+  // Capture outgoing ESP-NOW frames, and incoming ones from paired devices, to
+  // /sd/espnow/capture-*.log when SD is mounted; it stops at 64 MB per boot.
+  // Encrypted payloads are stored as-is (base64). Heartbeats dominate volume,
+  // so an optional sub-filter can skip them.
   bool espnowCaptureToSd;              // Master toggle: save ESP-NOW frames to SD
   bool espnowCaptureSkipHeartbeats;    // Skip type 7 HEARTBEAT and 14 BOND_HEARTBEAT
   // ESP-NOW device identity
@@ -1224,7 +1225,7 @@ struct Settings {
   bool mqttAutoStart;           // Auto-start MQTT client at boot if WiFi connected (default: false)
   String mqttHost;              // MQTT broker hostname or IP (default: "")
   int mqttPort;                 // MQTT broker port (default: 1883, 8883 for TLS)
-  int mqttTlsMode;              // 0=None, 1=TLS (no verify), 2=TLS+Verify (default: 0)
+  int mqttTlsMode;              // 0=None, 2=TLS+Verify; other values refuse to connect (default: 0)
   String mqttCaCertPath;        // Path to CA certificate file for verification (default: "")
   bool mqttSubscribeExternal;   // Subscribe to external topics for sensor data (default: false)
   String mqttSubscribeTopics;   // Comma-separated list of topics to subscribe (default: "")
@@ -1493,12 +1494,15 @@ inline bool isDeviceCipherText(const String& text) { return isDeviceCipherText(t
 String encryptString(const String& plaintext);
 String decryptString(const String& encrypted, bool internalResult = false);
 bool setInternalSecretSetting(String& field,const String& value,const SettingEntry* entry = nullptr);
+// The at-rest key: SHA-256 of eFuse MAC + flash UID, or (flash UID unreadable)
+// a random key kept in NVS namespace hw1devkey; never the MAC alone. Empty
+// when neither is available.
 String getDeviceEncryptionKey();
-// Boot-time self-healing for secrets saved while the flash-UID read failed.
-// A successful settings load performs the full selection itself. Call this
-// once afterward so a missing/unreadable settings file still gets an
-// identity-only selection before espnowIdentityLoadOrGenerate(). No-op after
-// a validated selection; it never regenerates or rewrites an identity.
+// Boot-time check of the device key against the stored secrets (logged).
+// A successful settings load performs it itself. Call this once afterward so
+// a missing/unreadable settings file still gets an identity-only check before
+// espnowIdentityLoadOrGenerate(). No-op after a check; it never regenerates
+// or rewrites an identity.
 void ensureDeviceKeyEpochSelected();
 
 // JSON-field secret helpers — the uniform way to (de)serialize a *recoverable*

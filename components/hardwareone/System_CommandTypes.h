@@ -128,6 +128,10 @@ struct CommandContext {
   // so there's no race between the scheduler advancing to the next automation
   // and cmd_exec actually running the command.
   char automationName[64] = {};
+  // How many automation runs deep this command is (0 = not started by one).
+  // cmd_automation_run refuses past a limit so `automation run` steps cannot
+  // loop forever.
+  uint8_t automationDepth = 0;
 };
 
 // Simple wrapper: command line + context
@@ -168,6 +172,10 @@ struct ExecReq {
   // under an internal-RAM portMUX when their address is external.
   std::atomic<uint32_t> syncOwnerRefs{0};
   std::atomic<bool> syncTimedOut{false};  // diagnostic only; not ownership
+
+  // Zeroizes `line` (it may carry a password). Every free path already runs
+  // r->~ExecReq() before free(), so none of them needs its own wipe.
+  ~ExecReq();
 };
 
 /*

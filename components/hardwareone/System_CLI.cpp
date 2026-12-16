@@ -2,6 +2,7 @@
 
 #include "OLED_Display.h"
 #include "System_CLI.h"
+#include "System_AuthIdentity.h"  // currentExecIsAdmin: who may clear the shared mirror
 #include "System_CLIMode.h"
 #include "System_Command.h"
 #include "System_CommandLimits.h"
@@ -33,6 +34,22 @@ static size_t renderModuleHelpPage(const CommandModule* module,
 CliState gCliState = CLI_NORMAL;
 bool gShowAllCommands = false;
 volatile bool gInHelpRender = false;
+
+// An admin's clear-screen reaches every CLI view, as before. A non-admin's
+// clears only their own screen (the reply they capture, their serial or BLE
+// link) and stays out of the shared web mirror.
+static void broadcastClearScreen() {
+  static const char kClearScreen[] = "\033[2J\033[H";
+  if (currentExecIsAdmin()) {
+    broadcastOutput(kClearScreen);
+    return;
+  }
+  const uint8_t route =
+      (uint8_t)(getCurrentCommandOutputMask() &
+                (MSG_ROUTE_SERIAL | MSG_ROUTE_FILE | MSG_ROUTE_BLE)) |
+      MSG_ROUTE_OLED | MSG_ROUTE_G2;
+  broadcastOutputCore_Routed(kClearScreen, sizeof(kClearScreen) - 1, route);
+}
 
 namespace {
 
@@ -189,7 +206,7 @@ bool cliHelpModeOwnedBySession(CommandSource source,
 // ============================================================================
 
 const char* renderHelpMain(bool showAll) {
-  broadcastOutput("\033[2J\033[H");
+  broadcastClearScreen();
   broadcastOutput("════════════════════════════════════════════════════════════════");
   BROADCAST_PRINTF("  CLI Help Menu%s", showAll ? " (All Commands)" : "");
   broadcastOutput("════════════════════════════════════════════════════════════════");
@@ -284,7 +301,7 @@ const char* renderHelpMain(bool showAll) {
 }
 
 const char* renderHelpSensors() {
-  broadcastOutput("\033[2J\033[H");
+  broadcastClearScreen();
   broadcastOutput("════════════════════════════════════════════════════════════════");
   BROADCAST_PRINTF("  Sensor Commands%s", gShowAllCommands ? " (All Available)" : " (Connected Only)");
   broadcastOutput("════════════════════════════════════════════════════════════════");
@@ -370,7 +387,7 @@ bool handleHelpNavigation(const String& cmd, char* out, size_t outSize) {
     return true;
   }
   if (lc == "clear") {
-    broadcastOutput("\033[2J\033[H");
+    broadcastClearScreen();
     respond();
     return true;
   }
@@ -937,7 +954,7 @@ static size_t renderModuleHelpPage(const CommandModule* module,
   // adding the page chrome. The body continues pacing every few frames.
   debugQueueBackpressure();
   char line[DEBUG_MSG_SIZE];
-  broadcastOutput("\033[2J\033[H");
+  broadcastClearScreen();
   broadcastOutput("════════════════════════════════════════════════════════════════");
   if (title) {
     if (pageCount > 1) {
@@ -1023,7 +1040,8 @@ static const char* cmd_help(const String& argsInput) {
       return error;
     }
     if (interactive) {
-      gWebMirror.clear();
+      // The mirror is every account's history: only an admin's help wipes it.
+      if (currentExecIsAdmin()) gWebMirror.clear();
       DEBUG_CLIF("[cmd_help] gCLIState -> CLI_HELP_MAIN");
     }
     gInHelpRender = true;
@@ -1153,6 +1171,12 @@ static const char* cmd_exit(const String& argsInput) {
 static const char* cmd_clear(const String& argsInput) {
   RETURN_VALID_IF_VALIDATE_CSTR();
 
+  // The shared mirror holds every account's commands: an admin's clear wipes
+  // it, anyone else's clears only their own screen.
+  if (!currentExecIsAdmin()) {
+    return "\033[2J\033[H"
+           "Screen cleared.";
+  }
   if (!gWebMirror.buf) { gWebMirror.init(gWebMirrorCap); }
   gWebMirror.clear();
   return "\033[2J\033[H"

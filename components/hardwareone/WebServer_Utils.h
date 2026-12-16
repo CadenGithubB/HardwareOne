@@ -54,6 +54,9 @@ void appendCommandToFeed(const char* source, const String& cmd,
 // CACHE_MUTEX_TIMEOUT_MS lives in System_Mutex.h (single canonical home).
 // Callers that need it should include System_Mutex.h directly or via System_I2C.h.
 
+// True while the main server runs HTTPS (WebServer_Server.h; defined there).
+extern bool gServerIsHttps;
+
 // ============================================================================
 // HTTP Response Helpers  (inline — avoids an extra function call)
 // ============================================================================
@@ -64,6 +67,11 @@ void appendCommandToFeed(const char* source, const String& cmd,
 // Saves two lines at every JSON endpoint.
 inline esp_err_t sendJsonResponse(httpd_req_t* req, const char* body, ssize_t len = HTTPD_RESP_USE_STRLEN) {
   httpd_resp_set_type(req, "application/json");
+  // httpd keeps the pointer until the send: literals only.
+  httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+  // Last header: if the handler filled httpd's header table, only this is lost.
+  // One day, as in streamBeginHtml: 'httpsenabled 0' must not lock browsers out.
+  if (gServerIsHttps) httpd_resp_set_hdr(req, "Strict-Transport-Security", "max-age=86400");
   return httpd_resp_send(req, body, len);
 }
 
@@ -91,6 +99,9 @@ inline esp_err_t webSendSessionChanged(httpd_req_t* req) {
 // the complete type in scope.
 struct AuthContext;
 bool webGuestAccessAllowed(httpd_req_t* req, const AuthContext& ctx);
+
+// The 403 admin_required JSON reply (code "admin_required").
+void webSendAdminRequired(httpd_req_t* req);
 
 // For a GET endpoint whose query selects a state change (for example
 // /api/gps/tracks?live=save): call before that branch. Non-guests pass; a
@@ -164,9 +175,18 @@ struct WebRecvPace {
   }
 };
 
-// A complete, NUL-terminated request body owned by the handler.
+// Zeroizes `size` bytes, then frees: login, password-change and register bodies
+// carry passwords, and freed PSRAM is not cleared.
+struct WebBodyDeleter {
+  size_t size = 0;
+  void operator()(char* p) const;
+};
+
+// A complete, NUL-terminated request body owned by the handler. Only
+// webReadRequestBody installs a pointer (with its size); handlers may call
+// data.reset() but never data.reset(ptr), which would keep the old size.
 struct WebBodyBuffer {
-  std::unique_ptr<char, void (*)(void*)> data{nullptr, free};
+  std::unique_ptr<char, WebBodyDeleter> data;
   size_t len = 0;
   WebBodyStatus status = WebBodyStatus::Empty;
   bool ok() const { return status == WebBodyStatus::Ok; }
@@ -193,6 +213,39 @@ WebBodyBuffer webReadRequestBody(httpd_req_t* req, size_t maxLen, const char* al
 // sends nothing).
 esp_err_t webSendBodyReadError(httpd_req_t* req, WebBodyStatus status, bool json = false);
 
+// ============================================================================
+// CLI batch bodies (/api/cli/batch and /api/bond/cli/batch)
+// ============================================================================
+
+// The most commands one batch may hold; a larger batch is refused before any
+// command runs. The Settings page sends one command per changed event kind or
+// debug flag (about 170 each on a 'set all' save) between beginwrite and
+// savesettings, to either endpoint.
+constexpr size_t kCliBatchMaxCommands = 256;
+
+// ArduinoJson reader over a batch body that records where the JSON ended, so
+// bytes after it are refused instead of ignored.
+struct CliBatchBodyReader {
+  const char* data;
+  size_t len;
+  size_t pos;
+  int read() { return pos < len ? static_cast<unsigned char>(data[pos++]) : -1; }
+  size_t readBytes(char* buffer, size_t length) {
+    const size_t n = length < len - pos ? length : len - pos;
+    memcpy(buffer, data + pos, n);
+    pos += n;
+    return n;
+  }
+  // True when anything but JSON whitespace follows the parsed value.
+  bool trailingData() const {
+    for (size_t i = pos; i < len; ++i) {
+      const char c = data[i];
+      if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return true;
+    }
+    return false;
+  }
+};
+
 // Text spliced into a hand-built JSON reply (file names, command errors,
 // status strings) goes through jsonQuote() from System_Utils.h.
 // sendJsonError sends {"success":false,"error":<message>}.
@@ -212,8 +265,10 @@ void webStreamImuIdentityJs(httpd_req_t* req);
 // main server and the restore-only server read them through this one loader.
 extern const char* const kHttpsCertPath;
 extern const char* const kHttpsKeyPath;
-// Reads both PEM files under the filesystem lock. True only when both exist
-// and both are non-empty; on false the two strings are left empty.
+// Reads both PEM files under the filesystem lock. True only when both exist,
+// both are non-empty and the key matches the certificate (a refused pair is
+// named on the console); on false the two strings are left empty and the
+// key's old bytes zeroized.
 bool webLoadHttpsCertPair(String& certOut, String& keyOut, const char* reason);
 #endif
 

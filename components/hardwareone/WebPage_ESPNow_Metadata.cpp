@@ -57,7 +57,7 @@ esp_err_t handleEspNowMetadata(httpd_req_t* req) {
   if (sscanf(macParam, "%02hhx:%02hhx:%02hhx:%02hhx:%02hhx:%02hhx",
              &targetMac[0], &targetMac[1], &targetMac[2],
              &targetMac[3], &targetMac[4], &targetMac[5]) != 6) {
-    WARN_ESPNOWF("[METADATA] API: invalid MAC format after decode: '%s' (raw: '%s')", macParam, macDecoded.c_str());
+    WARN_ESPNOWF("[METADATA] API: invalid MAC format: '%s'", LogSafeText(macDecoded).c_str());
     httpd_resp_send(req, "{\"found\":false,\"error\":\"Invalid MAC format\"}", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
   }

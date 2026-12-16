@@ -937,22 +937,32 @@ static MicWavRepairDecision micWavRepairDecide(const uint8_t* head, size_t headL
 // One power cut interrupts one recording; the cap only bounds a backlog of
 // empty leftovers, which later boots finish.
 static constexpr size_t kMicRepairMaxPerFolder = 8;
+static constexpr char kMicRepairTmpSuffix[] = ".wav.tmp";
 
 struct MicWavRepairJob {
   char path[96];
+  const char* folder;  // kMicRecLittleFs or kMicRecSd
   MicWavRepairDecision decision;
   uint8_t head[sizeof(WavHeader)];
 };
 
-// Boot only: nothing can be recording yet, so no file here is in use.
-static void micRecordingRepairFolder(const char* folder, int& repaired, int& removed) {
+struct MicWavRepairBatch {
+  size_t count;
+  MicWavRepairJob jobs[kMicRepairMaxPerFolder * 2];
+};
+
+// Boot only, before anything can record: lists the interrupted recordings of
+// one folder. Only listing happens here; the work runs later, off the boot
+// path (micRecordingRepairRun). A copy left by a repair that a reset cut short
+// is removed: its original is still in the folder and is listed again.
+static void micRecordingRepairScan(const char* folder, MicWavRepairBatch& batch, int& removed) {
   const String folderPath(folder);
   // trusted: recorder-owned files only, confined to the recordings tree of
   // the tier the folder names.
   const AuthContext auth =
       VFS::systemAuth(VFS::recordingScopeFor(folderPath), "mic.record.repair");
-  MicWavRepairJob* jobs = nullptr;
-  size_t jobCount = 0;
+  char stale[kMicRepairMaxPerFolder][96];
+  size_t staleCount = 0;
   {
     // Decide while listing; act after the directory is closed, so no entry
     // changes under the iterator.
@@ -960,36 +970,138 @@ static void micRecordingRepairFolder(const char* folder, int& repaired, int& rem
     if (!VFS::existsGuarded(folderPath, auth)) return;
     File dir = VFS::openGuarded(folderPath, "r", auth);
     if (!dir || !dir.isDirectory()) return;
-    for (File f = dir.openNextFile(); f && jobCount < kMicRepairMaxPerFolder;
-         f = dir.openNextFile()) {
+    size_t found = 0;
+    for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
       if (f.isDirectory()) continue;
       const String name = f.name();
-      if (!name.startsWith("rec_") || !name.endsWith(".wav")) continue;
+      if (!name.startsWith("rec_")) continue;
+      if (name.endsWith(kMicRepairTmpSuffix)) {
+        if (staleCount < kMicRepairMaxPerFolder) {
+          const int n = snprintf(stale[staleCount], sizeof(stale[0]), "%s/%s", folder, name.c_str());
+          if (n > 0 && static_cast<size_t>(n) < sizeof(stale[0])) ++staleCount;
+        }
+        continue;
+      }
+      if (!name.endsWith(".wav")) continue;
+      if (found >= kMicRepairMaxPerFolder ||
+          batch.count >= sizeof(batch.jobs) / sizeof(batch.jobs[0])) continue;
       const size_t size = f.size();
       uint8_t head[sizeof(WavHeader)];
       const size_t got = size >= sizeof(head) ? f.read(head, sizeof(head)) : 0;
       const MicWavRepairDecision d = micWavRepairDecide(head, got, size);
       if (d.action == MicWavRepairAction::LEAVE) continue;
-      if (!jobs) {
-        jobs = static_cast<MicWavRepairJob*>(ps_calloc(
-            kMicRepairMaxPerFolder, sizeof(MicWavRepairJob),
-            AllocPolicy::PreferPsram, "mic.rec.repair"));
-        if (!jobs) break;
-      }
-      MicWavRepairJob& job = jobs[jobCount];
+      MicWavRepairJob& job = batch.jobs[batch.count];
       const int n = snprintf(job.path, sizeof(job.path), "%s/%s", folder, name.c_str());
       if (n <= 0 || static_cast<size_t>(n) >= sizeof(job.path)) continue;
+      job.folder = folder;
       job.decision = d;
       memcpy(job.head, head, sizeof(job.head));
-      ++jobCount;
+      ++batch.count;
+      ++found;
     }
     dir.close();
   }
-  for (size_t i = 0; i < jobCount; ++i) {
-    const MicWavRepairJob& job = jobs[i];
+  for (size_t i = 0; i < staleCount; ++i) {
+    FsLockGuard fsGuard("mic.record.repair.stale");
+    if (VFS::removeGuarded(String(stale[i]), auth)) ++removed;
+  }
+}
+
+// LittleFS cannot change the start of a file in place: writing the 44-byte
+// header makes it rewrite the whole file inside one call, with the filesystem
+// lock held (97 s for a 36 s recording, measured 2026-11-26). So the audio is
+// copied into a new file under the finished header, a piece at a time with the
+// lock released between pieces, and the copy then replaces the original. A
+// reset during the copy leaves the original for the next boot.
+static bool micWavRepairByCopy(const MicWavRepairJob& job, const AuthContext& auth,
+                               const WavHeader& h) {
+  uint64_t total = 0, used = 0, freeBytes = 0;
+  if (!VFS::getStats(VFS::INTERNAL, total, used, freeBytes) ||
+      freeBytes < static_cast<uint64_t>(h.dataSize) + sizeof(WavHeader) + 64 * 1024) {
+    return false;
+  }
+  const String path(job.path);
+  String tmp(job.path);
+  tmp.remove(tmp.length() - 4);  // ".wav"
+  if (!tmp.concat(kMicRepairTmpSuffix)) return false;
+  constexpr size_t kPiece = 8192;
+  uint8_t* buf = static_cast<uint8_t*>(
+      ps_calloc(1, kPiece, AllocPolicy::PreferPsram, "mic.rec.repair.copy"));
+  if (!buf) return false;
+  File in, out;
+  bool ok = false;
+  {
+    FsLockGuard fsGuard("mic.record.repair.open");
+    in = VFS::openGuarded(path, "r", auth);
+    out = VFS::openGuarded(tmp, "w", auth, true);
+    ok = in && out && in.seek(sizeof(WavHeader)) &&
+         out.write(reinterpret_cast<const uint8_t*>(&h), sizeof(h)) == sizeof(h);
+  }
+  uint32_t left = h.dataSize;
+  while (ok && left > 0) {
+    const size_t want = left < kPiece ? left : kPiece;
+    {
+      FsLockGuard fsGuard("mic.record.repair.copy");
+      ok = in.read(buf, want) == want && out.write(buf, want) == want;
+    }
+    left -= want;
+    vTaskDelay(1);
+  }
+  {
+    FsLockGuard fsGuard("mic.record.repair.promote");
+    if (out) {
+      out.flush();
+      ok = ok && !out.getWriteError() && out.size() == h.dataSize + sizeof(WavHeader);
+      out.close();
+    }
+    if (in) in.close();
+    ok = ok && VFS::replaceFileGuarded(tmp, path, auth);
+    if (!ok) VFS::removeGuarded(tmp, auth);
+  }
+  free(buf);
+  return ok;
+}
+
+// "r+" keeps the audio: only the header is rewritten. Quick on the SD card;
+// on LittleFS the fallback when there is no room for a copy.
+static bool micWavRepairInPlace(const MicWavRepairJob& job, const AuthContext& auth,
+                                const WavHeader& h) {
+  FsLockGuard fsGuard("mic.record.repair");
+  File out = VFS::openGuarded(String(job.path), "r+", auth);
+  bool ok = static_cast<bool>(out);
+  if (ok) {
+    ok = out.seek(0) &&
+         out.write(reinterpret_cast<const uint8_t*>(&h), sizeof(h)) == sizeof(h);
+    out.flush();
+    ok = ok && !out.getWriteError();
+    out.close();
+  }
+  return ok;
+}
+
+static void micRecordingRepairRun(MicWavRepairBatch* batch) {
+  int repaired = 0, removed = 0;
+  for (size_t i = 0; i < batch->count; ++i) {
+    const MicWavRepairJob& job = batch->jobs[i];
     const String path(job.path);
-    FsLockGuard fsGuard("mic.record.repair");
+    const AuthContext auth =
+        VFS::systemAuth(VFS::recordingScopeFor(String(job.folder)), "mic.record.repair");
+    // The list was made at boot. A recording started since may have taken the
+    // same name, so the file must still be the interrupted one that was listed.
+    if (micRecordingBusy() && strcmp(job.path, sCurrentRecordingPath) == 0) continue;
+    {
+      FsLockGuard fsGuard("mic.record.repair.recheck");
+      File f = VFS::openGuarded(path, "r", auth);
+      if (!f) continue;
+      const size_t size = f.size();
+      uint8_t head[sizeof(WavHeader)];
+      const size_t got = size >= sizeof(head) ? f.read(head, sizeof(head)) : 0;
+      f.close();
+      const MicWavRepairDecision now = micWavRepairDecide(head, got, size);
+      if (now.action != job.decision.action || now.dataSize != job.decision.dataSize) continue;
+    }
     if (job.decision.action == MicWavRepairAction::REMOVE) {
+      FsLockGuard fsGuard("mic.record.repair.remove");
       if (VFS::removeGuarded(path, auth)) {
         ++removed;
         logSystemEvent("MIC", "removed %s: interrupted recording with no audio saved",
@@ -1001,16 +1113,8 @@ static void micRecordingRepairFolder(const char* folder, int& repaired, int& rem
     memcpy(static_cast<void*>(&h), job.head, sizeof(h));
     h.dataSize = job.decision.dataSize;
     h.fileSize = job.decision.dataSize + sizeof(WavHeader) - 8;
-    // "r+" keeps the audio: only the header is rewritten.
-    File out = VFS::openGuarded(path, "r+", auth);
-    bool ok = static_cast<bool>(out);
-    if (ok) {
-      ok = out.seek(0) &&
-           out.write(reinterpret_cast<const uint8_t*>(&h), sizeof(h)) == sizeof(h);
-      out.flush();
-      ok = ok && !out.getWriteError();
-      out.close();
-    }
+    const bool ok = (job.folder == kMicRecLittleFs && micWavRepairByCopy(job, auth, h)) ||
+                    micWavRepairInPlace(job, auth, h);
     if (ok) {
       ++repaired;
       logSystemEvent("MIC", "repaired %s: recording cut short by a reset, %lu ms kept",
@@ -1021,16 +1125,38 @@ static void micRecordingRepairFolder(const char* folder, int& repaired, int& rem
       logSystemEvent("MIC", "could not repair interrupted recording %s", job.path);
     }
   }
-  free(jobs);
-}
-
-void micRecordingRepairInterrupted() {
-  int repaired = 0, removed = 0;
-  micRecordingRepairFolder(kMicRecLittleFs, repaired, removed);
-  if (VFS::isSdWritable()) micRecordingRepairFolder(kMicRecSd, repaired, removed);
   if (repaired || removed) {
     INFO_MIC_LIFECYCLEF("Interrupted recordings: %d repaired, %d empty removed",
                         repaired, removed);
+  }
+  free(batch);
+}
+
+static void micRecordingRepairTask(void* arg) {
+  // Let the boot finish first: its own file work would wait on each piece of
+  // the copy (a boot with a repair took 28 s against 14 s, 2026-12-15).
+  vTaskDelay(pdMS_TO_TICKS(20000));
+  micRecordingRepairRun(static_cast<MicWavRepairBatch*>(arg));
+  vTaskDelete(nullptr);
+}
+
+// Called once at boot, before anything can record. The listing is done here;
+// the repair runs in a low-priority task so a long recording does not hold up
+// the boot.
+void micRecordingRepairInterrupted() {
+  MicWavRepairBatch* batch = static_cast<MicWavRepairBatch*>(
+      ps_calloc(1, sizeof(MicWavRepairBatch), AllocPolicy::PreferPsram, "mic.rec.repair"));
+  if (!batch) return;
+  int stale = 0;
+  micRecordingRepairScan(kMicRecLittleFs, *batch, stale);
+  if (VFS::isSdWritable()) micRecordingRepairScan(kMicRecSd, *batch, stale);
+  if (batch->count == 0) {
+    free(batch);
+    return;
+  }
+  if (xTaskCreateLogged(micRecordingRepairTask, "mic_repair", MIC_REPAIR_STACK_BYTES, batch,
+                        TASK_PRIORITY_LOW, nullptr, "mic.repair") != pdPASS) {
+    micRecordingRepairRun(batch);  // no task: repair now, as before
   }
 }
 

@@ -328,6 +328,7 @@ set(hardwareone_srcs
         System_DeviceName.cpp
         System_Clock.cpp
         System_NTP.cpp
+        System_TlsTrust.cpp  # body compiled only with MQTT or the LLM HTTP client
         network/wifi/System_WiFiNetworks.cpp
 )
 

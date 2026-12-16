@@ -1797,7 +1797,7 @@ static bool guardedNormalize(const String& in, String& out, const char* op,
                              const AuthContext& ctx) {
   if (!normalizeFsPath(in, out)) {
     DEBUG_STORAGEF("[PERM] DENY %s '%s' role=%s reason=path-rejected (traversal/empty)",
-                   op, in.c_str(),
+                   op, logSafeField(in, 128).c_str(),
                    ctx.user.length() == 0 ? "anon" : ctx.user.c_str());
     return false;
   }

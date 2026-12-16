@@ -157,6 +157,10 @@ static bool queueAutomationSubCommand(const char* cmd, const char* owner, const 
   uc.ctx.validateOnly = false;
   uc.ctx.replyHandle = nullptr;
   uc.ctx.httpReq = nullptr;
+  // One deeper than the command queueing it; a scheduled fire (no context on
+  // the scheduler's task) starts at 1.
+  const CommandContext* cur = static_cast<const CommandContext*>(currentCommandContext());
+  uc.ctx.automationDepth = cur ? (uint8_t)(cur->automationDepth + 1) : 1;
   if (autoName && autoName[0]) {
     strncpy(uc.ctx.automationName, autoName, sizeof(uc.ctx.automationName) - 1);
     uc.ctx.automationName[sizeof(uc.ctx.automationName) - 1] = '\0';
@@ -977,7 +981,8 @@ struct AutomationsCacheEntry {
 static_assert(sizeof(AutomationsCacheEntry) == 16,
               "AutomationsCacheEntry must remain within its 16-byte entry budget");
 
-static constexpr int kAutomationsCacheMax = 64;
+// One entry per stored automation: the store never holds more (kAutomationsMax).
+static constexpr int kAutomationsCacheMax = kAutomationsMax;
 // Cache lifetime and publication share one short lock. File reads, JSON
 // parsing and command dispatch always run outside it. Only automationTick's
 // main task uses the condition back-off and full scheduler tick.
@@ -1171,6 +1176,15 @@ struct AutomationVolatileSchedule {
     Entry* e = find(id, slot);
     if (!e || e->intervalMs != intervalMs) return fileNextAt;
     return fileNextAt > (time_t)e->nextAt ? fileNextAt : (time_t)e->nextAt;
+  }
+  // A next run later than one interval from `now` comes from a wrong future
+  // clock: it is pulled back to one interval from now.
+  void clampTo(time_t now) {
+    for (Entry& e : entries) {
+      if (e.id == 0) continue;
+      const time_t limit = now + stepOf(e.intervalMs);
+      if ((time_t)e.nextAt > limit) e.nextAt = (uint32_t)limit;
+    }
   }
   // Sweep: drop entries whose trigger is disabled or no longer in the file.
   void beginSweep() {
@@ -1599,6 +1613,7 @@ static void rebuildAutomationsCache() {
   automationVolatileSweep(true);
   if (!clockSet) automationUptimeSweep(true);
   for (JsonObjectConst a : autos) {
+    // Only a file written past `automation add` and the restore check holds more.
     if (n >= kAutomationsCacheMax) { sawAll = false; break; }
     sAutomationsCache[n].id = a["id"].as<long>();
     sAutomationsCache[n].enabled = a["enabled"] | false;
@@ -1674,7 +1689,7 @@ static void rebuildAutomationsCache() {
 // forever-spin the event-trigger defense in rebuildAutomationsCache() guards
 // against. Re-checking a sensor condition a few times a second buys nothing,
 // so a blocked automation is muted for kCondBlockMs and re-evaluated after.
-// Ring buffer, same shape as the EVENT fire cooldown below.
+// A ring of the last kCondBlockSlots blocked ids.
 static constexpr int      kCondBlockSlots = 16;
 static constexpr uint32_t kCondBlockMs    = 5000;
 static long     sCondBlockId[kCondBlockSlots] = {};
@@ -2162,6 +2177,16 @@ static const char* automationAddNumber(const char* key, const String& text, long
   return reply;
 }
 
+// The last day a yearly trigger may name in `month` (1..12), 0 for no month.
+// February takes 29: nextFire runs it on the 28th in other years.
+static int automationYearlyMaxDay(int month) {
+  static const uint8_t kDays[12] = {31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  return (month >= 1 && month <= 12) ? kDays[month - 1] : 0;
+}
+static const char kAutomationYearlyDateReply[] =
+    "Error: That month has no such day. A yearly trigger needs a real date "
+    "(February 29 runs on the 28th in other years).";
+
 // automationMutateErrorReply and automationCallerMayChange are defined with
 // the enable/disable command below.
 static const char* automationMutateErrorReply(AutomationsMutateResult result, const char* refusal);
@@ -2175,6 +2200,7 @@ struct AutomationAddContext {
   bool callerIsAdmin;
   const char* reply;      // the refusal, when the mutator fails
   const String* steps;    // the commands= text, checked against the owner's role
+  int callerRank;         // automationCallerRank(), taken before the store is locked
 };
 
 // Writes the refusal for one step an account may not run (commandRoleRefusalFor):
@@ -2296,6 +2322,160 @@ static const char* automationOwnerStepsRefusal(const String& owner, const String
   return nullptr;
 }
 
+static const char* automationSecretStepsRefusal(const String& steps, unsigned depth, bool save);
+
+// A step that takes a password or other secret, found as the audit log finds
+// it (redactCmdForAudit): automations.json holds each step as plain text and
+// goes into backups. Split as automationOwnerStepRefusal splits, with the
+// same depth limit where a step recurses. Masks that hide no secret pass:
+// addresses, a dictated text, and an llmhttpurl without credentials or query
+// (the command refuses those anyway). A nested `automation add` is checked by
+// its own steps. `save` (automation add) also refuses a step no command
+// matches, unless it is sent to the bonded device, and returns its own reply;
+// otherwise (a restored file) an unknown
+// verb passes, since this build cannot tell what it hides or run it, and the
+// reply is a fixed text, as the caller may be on another task.
+static const char* automationSecretStepRefusal(const String& stepIn, unsigned depth, bool save) {
+  String step = stepIn;
+  step.trim();
+  if (step.length() == 0) return nullptr;
+  const bool conditional =
+      step.length() > 3 && (step[0] == 'I' || step[0] == 'i') &&
+      (step[1] == 'F' || step[1] == 'f') && isspace(static_cast<unsigned char>(step[2]));
+  if (conditional) {
+    if (depth >= 4) return "Error: conditional steps nest more than 4 deep. Not saved.";
+    int thenEnd = 0;
+    const int thenStart = automationRunKeyword(step, "THEN", 2, &thenEnd);
+    if (thenStart < 0) return nullptr;  // the chain syntax check reports it
+    int elseEnd = 0;
+    const int elseStart = automationRunKeyword(step, "ELSE", thenEnd, &elseEnd);
+    const String thenStep =
+        step.substring(thenEnd, elseStart >= 0 ? elseStart : (int)step.length());
+    if (const char* refusal = automationSecretStepRefusal(thenStep, depth + 1, save)) {
+      return refusal;
+    }
+    if (elseStart < 0) return nullptr;
+    return automationSecretStepRefusal(step.substring(elseEnd), depth + 1, save);
+  }
+  if (strncasecmp(step.c_str(), "PRINT ", 6) == 0) return nullptr;
+  // A bond remote step (remote:, "remote ", @; as commandRoleRefusalFor reads
+  // them) is judged by the command it carries. A nested prefix is unwrapped
+  // too, for the compare only: the owner check refuses it on a save. Index
+  // scan, one copy: a restored step may be a long run of prefixes.
+  int wraps = 0;
+  {
+    const char* p = step.c_str();
+    const int stepLen = step.length();
+    int pos = 0;
+    for (;;) {
+      if (strncmp(p + pos, "remote:", 7) == 0 || strncmp(p + pos, "remote ", 7) == 0) {
+        pos += 7;
+      } else if (p[pos] == '@' && pos + 1 < stepLen) {
+        pos += 1;
+      } else {
+        break;
+      }
+      while (pos < stepLen && isspace(static_cast<unsigned char>(p[pos]))) ++pos;
+      ++wraps;
+    }
+    if (pos > 0) step = step.substring(pos);
+  }
+  const CommandArgs args(step);
+  if (args.count() > 1 && args.arg(0).equalsIgnoreCase("automation") &&
+      args.arg(1).equalsIgnoreCase("add")) {
+    if (depth >= 4) return "Error: automations nest more than 4 deep. Not saved.";
+    const CommandArgs nested(args.remaining(1));
+    String steps = nested.value("commands");
+    if (steps.length() == 0) steps = nested.value("command");
+    return automationSecretStepsRefusal(steps, depth + 1, save);
+  }
+  // Known before the exemptions below, so their verbs are refused on a save
+  // when this build lacks them, as any other unknown verb is.
+  const bool known = findCommand(step) != nullptr;
+  EXT_RAM_BSS_ATTR static char reply[256];
+  // A save refuses an unknown verb in a branch step, as the top-level loop
+  // does for a top-level step. A step sent to the bonded device (wraps >= 1;
+  // a nested wrap is refused by the owner check, NestedRemote) may name a verb
+  // only the peer has (a lean build running 'IF x THEN @thermalstart'); it is
+  // checked against the redaction rules below instead.
+  if (save && !known && wraps == 0) {
+    snprintf(reply, sizeof(reply), "Error: Unknown command '%.60s'. Not saved.",
+             redactCmdForAudit(step).c_str());
+    return reply;
+  }
+  if (args.count() > 1 && args.arg(0).equalsIgnoreCase("dictate") &&
+      (args.arg(1).equalsIgnoreCase("result") || args.arg(1).equalsIgnoreCase("fail"))) {
+    return nullptr;
+  }
+  if (args.arg(0).equalsIgnoreCase("llmhttpurl")) {
+    const String url = args.remaining(0);
+    if (url.indexOf('@') < 0 && url.indexOf('?') < 0 && url.indexOf('#') < 0) return nullptr;
+  }
+  const String safe = redactCmdForAudit(step);
+  if (known) {
+    if (safe == maskMacTokens(step)) return nullptr;
+  } else if (!auditRedactionRuleApplies(step)) {
+    // Unknown here (a verb only the bonded peer has, or a restore from a
+    // fuller build). Its mask looks like a rule's, so ask whether a redaction
+    // rule names it: a secret command this build lacks is still caught.
+    return nullptr;
+  }
+  if (!save) return "takes a password or other secret";
+  snprintf(reply, sizeof(reply),
+           "Error: The step '%.60s' takes a password or other secret. Automations are "
+           "stored as plain text and copied into backups, so it is not saved. Run it by hand.",
+           safe.c_str());
+  return reply;
+}
+
+// Every `;`-separated step, checked for a secret.
+static const char* automationSecretStepsRefusal(const String& steps, unsigned depth, bool save) {
+  int start = 0;
+  const int len = steps.length();
+  for (int i = 0; i <= len; ++i) {
+    if (i == len || steps[i] == ';') {
+      if (const char* refusal =
+              automationSecretStepRefusal(steps.substring(start, i), depth, save)) {
+        return refusal;
+      }
+      start = i + 1;
+    }
+  }
+  return nullptr;
+}
+
+const char* automationStepsSecretRefusal(const String& steps) {
+  return automationSecretStepsRefusal(steps, 0, false);
+}
+
+// Above every account: a reserved name ("system", the bypass and bond
+// stamps) as an owner, and the trusted system identity as an editor.
+constexpr int kAutomationRankReserved = kRoleRankSuperAdmin + 1;
+
+// The editing identity's rank. The steps of an edit run as the stored owner,
+// and the step check sees only each command's registry row, not its
+// arguments: `filewrite "/system/..."` or a read of the owner's own
+// transcripts passes it while running as the owner. So only the owner, or an
+// identity that may already do anything any account may (a super admin, the
+// live bond, the system), changes another account's steps; see
+// automationAddMutation.
+static int automationCallerRank(const String& caller) {
+  if (isSystemIdentity(currentAuthContext())) return kAutomationRankReserved;
+  if (isSuperAdminUser(caller)) return kRoleRankSuperAdmin;
+  if (currentExecIsAdmin()) return kRoleRankAdmin;
+  return kRoleRankUser;
+}
+
+// The stored owner's rank, read live. A reserved name ranks above every
+// account, so only that identity (or the system) can edit what it owns. An
+// owner whose role cannot be read counts as a super admin: fail closed.
+static int automationOwnerRank(const String& owner) {
+  if (isReservedUsername(owner)) return kAutomationRankReserved;
+  String role;
+  if (!getUserAuthorizationRole(owner, role)) return kRoleRankSuperAdmin;
+  return userRoleRank(role);
+}
+
 // Adds the built automation to the parsed store. With id=<n>: an entry that
 // holds that id is removed first, after the creator-or-admin check (an edit),
 // and the new entry takes its id. Without: the entry gets a new id that no
@@ -2306,7 +2486,7 @@ static AutomationsMutation automationAddMutation(JsonDocument& doc, JsonArray au
   (void)errorOut;
   AutomationAddContext* ctx = static_cast<AutomationAddContext*>(opaque);
   // A new automation belongs to whoever adds it. An edit never changes the
-  // owner, also when an admin edits another account's automation.
+  // owner, also when a super admin edits another account's automation.
   String owner = ctx->caller;
   bool editsStored = false;
   if (ctx->hasOverrideId) {
@@ -2316,17 +2496,36 @@ static AutomationsMutation automationAddMutation(JsonDocument& doc, JsonArray au
       DEBUG_AUTOMATIONSF("[autos add/edit] Editing existing id=%ld createdBy='%s' requestedBy='%s' isAdmin=%d",
              ctx->id, existing["createdBy"] | "", ctx->caller.c_str(), ctx->callerIsAdmin);
       if (!automationCallerMayChange(existing, ctx->caller, ctx->callerIsAdmin)) {
-        ctx->reply = "Error: You do not have permission to edit this automation. Only the creator or an admin can edit it.";
+        ctx->reply = "Error: You do not have permission to edit this automation. Only the creator or a super admin can edit it.";
         return AutomationsMutation::Failed;
       }
       owner = existing["createdBy"] | "";
       editsStored = true;
+      // The steps of an edit run as the stored owner. An editor who is not
+      // the owner would borrow the owner's identity: an admin writing
+      // /system through a super admin's automation, or reading another
+      // account's transcripts through theirs.
+      if (owner != ctx->caller) {
+        int needed = automationOwnerRank(owner);
+        if (needed < kRoleRankSuperAdmin) needed = kRoleRankSuperAdmin;
+        if (ctx->callerRank < needed) {
+          ctx->reply = "Error: Only the automation's owner or a super admin can edit it. "
+                       "An admin can still disable or delete it.";
+          return AutomationsMutation::Failed;
+        }
+      }
     }
   }
+  // A new automation past the limit is refused; an edit replaces its entry.
+  static_assert(kAutomationsMax == 64, "the refusal below names the limit");
+  if (!editsStored && automations.size() >= (size_t)kAutomationsMax) {
+    ctx->reply = "Error: 64 automations are stored, the most this device keeps. Not saved. "
+                 "Delete one first, or edit one with id=<n>.";
+    return AutomationsMutation::Failed;
+  }
   // Every step against the owner's role, before anything is removed. An edit
-  // by someone else is checked against the editor's role too: an
-  // administrator editing a super admin's automation must not store a step
-  // only a super admin may run, which would then run as that super admin.
+  // by someone else is checked against the editor's role too, so an editor
+  // never stores a step its own role may not run.
   if (const char* refusal = automationOwnerStepsRefusal(owner, *ctx->steps)) {
     ctx->reply = refusal;
     return AutomationsMutation::Failed;
@@ -2453,6 +2652,9 @@ const char* cmd_automation_add(const String& argsInput) {
           // itself running inside executeCommand on cmd_exec) doubles the
           // already-deep stack and causes an overflow on 24 KB budgets.
           // findCommand() is a plain registry walk with no stack-heavy setup.
+          // The step is looked up as written: unlike a branch step
+          // (automationSecretStepRefusal), a top-level remote:/@ step is not
+          // unwrapped here and stays refused as unknown.
           if (!findCommand(part)) {
             const String safePart = redactAutomationCommandForAudit(part);
             if (!ensureDebugBuffer()) return kCommandReplyOutOfMemory;
@@ -2465,7 +2667,8 @@ const char* cmd_automation_add(const String& argsInput) {
       start = i + 1;
     }
   }
-  
+  if (const char* refusal = automationSecretStepsRefusal(combined, 0, true)) return refusal;
+
   // The numbers the stored trigger takes. The form sends the time, delay and
   // interval fields with every type, so each is checked for the type that
   // uses it; the others are checked whenever they are given.
@@ -2553,6 +2756,10 @@ const char* cmd_automation_add(const String& argsInput) {
     if (typeNorm == "attime" && recurrence == "yearly" && monthOfYear.length() == 0) {
       return "Error: recurrence=yearly needs month=1..12.";
     }
+    if (typeNorm == "attime" && recurrence == "yearly" &&
+        dayOfMonthValue > automationYearlyMaxDay((int)monthValue)) {
+      return kAutomationYearlyDateReply;
+    }
   }
 
   // id= adds or replaces the automation with that id. Only an id the scheduler
@@ -2613,6 +2820,19 @@ const char* cmd_automation_add(const String& argsInput) {
         const int swi = sv["weekInterval"] | 1;
         if (swi < 1 || swi > 52) {
           return "Error: weekInterval of a secondary time trigger must be a whole number from 1 to 52.";
+        }
+        const char* srec = sv["recurrence"] | "";
+        if ((strcmp(srec, "yearly") == 0 || strcmp(srec, "Yearly") == 0) &&
+            (sv["dayOfMonth"] | 0) > automationYearlyMaxDay(sv["month"] | 0)) {
+          return kAutomationYearlyDateReply;
+        }
+      }
+      // An interval the scheduler cannot read was stored without one.
+      if (strcmp(stype, "interval") == 0) {
+        JsonVariantConst sims = sv["intervalMs"];
+        if (!sims.is<uint32_t>() || sims.as<uint32_t>() < 1000) {
+          return "Error: intervalMs of a secondary interval trigger must be a whole number "
+                 "from 1000 to 4294967295.";
         }
       }
     }
@@ -2791,7 +3011,8 @@ const char* cmd_automation_add(const String& argsInput) {
   // refused file or a missing permission is still reported) and nothing is
   // written, not even the empty store of a first add.
   AutomationAddContext ctx{entryDoc.as<JsonObjectConst>(), hasOverrideId, (long)id,
-                           currentExecUser(), currentExecIsAdmin(), nullptr, &combined};
+                           currentExecUser(), currentExecIsAdmin(), nullptr, &combined,
+                           automationCallerRank(currentExecUser())};
   String error;
   const AutomationsMutateResult result = mutateAutomationsJson(
       "automation.add", automationAddMutation, &ctx,
@@ -3034,6 +3255,14 @@ const char* cmd_automation_run(const String& argsInput) {
   if (!parseIntArg(idStr, 1, kAutomationIdMax, id)) return kAutomationIdArgReply;
   // The id in the form the lines below print.
   idStr = String(id);
+
+  // An automation whose steps run automations (itself, or a cycle) stops
+  // here instead of looping forever; checked before the file read.
+  static constexpr uint8_t kAutomationRunMaxDepth = 4;
+  const CommandContext* cur = static_cast<const CommandContext*>(currentCommandContext());
+  if (cur && cur->automationDepth >= kAutomationRunMaxDepth) {
+    return "Error: automations started from automations more than 4 deep are not run";
+  }
   
   PSRAM_JSON_DOC(doc);
   DeserializationError parseErr;
@@ -4074,6 +4303,10 @@ struct AutomationRecomputeContext {
   // time of day, in every automation, disabled ones too (enabling one keeps
   // its stored next run). Intervals count seconds and keep theirs.
   bool timeOfDayOnly;
+  // automationClockClamp: a stored next run is only lowered, never raised,
+  // and only when no correct clock at or before now could have made it.
+  // Disabled automations too: enabling one keeps its stored next run.
+  bool clampOnly;
 };
 
 static AutomationsMutation automationRecomputeMutation(JsonDocument& doc, JsonArray autos,
@@ -4084,7 +4317,10 @@ static AutomationsMutation automationRecomputeMutation(JsonDocument& doc, JsonAr
   const time_t now = ctx->now;
   int rewritten = 0, skipped = 0;
   for (JsonObject automation : autos) {
-    if (!ctx->timeOfDayOnly && !(automation["enabled"] | false)) { skipped++; continue; }
+    if (!ctx->timeOfDayOnly && !ctx->clampOnly && !(automation["enabled"] | false)) {
+      skipped++;
+      continue;
+    }
     JsonArray arr = automation["triggers"].as<JsonArray>();
     if (arr.isNull()) { skipped++; continue; }
 
@@ -4111,7 +4347,24 @@ static AutomationsMutation automationRecomputeMutation(JsonDocument& doc, JsonAr
         case Trigger::TIME:
         case Trigger::MONTHLY:
         case Trigger::YEARLY: {
+          // A wrong future clock that fired an every-N-weeks trigger left its
+          // anchor in the future, which makes every week match: start over.
+          bool anchorReset = false;
+          if (ctx->clampOnly && triggers[idx].type == Trigger::TIME &&
+              triggers[idx].weekInterval > 1 && triggers[idx].anchor > now) {
+            triggers[idx].anchor = 0;
+            tobj.remove("anchor");
+            anchorReset = true;
+          }
           const time_t na = nextFire(triggers[idx], now);
+          if (ctx->clampOnly && !anchorReset) {
+            // A clock a little behind the one that last fired (an RTC or mesh
+            // clock at boot) sees the stored run one occurrence ahead: keep it,
+            // or that occurrence runs twice. Intervals: at most now + one step.
+            const time_t limit = triggers[idx].type == Trigger::INTERVAL
+                                     ? na : (na > 0 ? nextFire(triggers[idx], na) : 0);
+            if (na <= 0 || limit <= 0 || (time_t)(tobj["nextAt"] | 0UL) <= limit) break;
+          }
           tobj["nextAt"] = (unsigned long)na;
           if (triggers[idx].type == Trigger::TIME && triggers[idx].weekInterval > 1 &&
               triggers[idx].anchor > 0) {
@@ -4133,7 +4386,7 @@ static AutomationsMutation automationRecomputeMutation(JsonDocument& doc, JsonAr
 
 static int automationRecomputeAllClockTriggers(time_t now, int* outSkipped) {
   if (outSkipped) *outSkipped = 0;
-  AutomationRecomputeContext ctx{now, 0, 0, false};
+  AutomationRecomputeContext ctx{now, 0, 0, false, false};
   String error;
   // ONE locked read-modify-write for the lot; nothing to rewrite, no write.
   const AutomationsMutateResult result = mutateAutomationsJson(
@@ -4148,7 +4401,7 @@ void automationZoneChanged() {
   // Without a set clock these triggers wait for it and get their first run
   // then (automationSeedFirstRuns), already in the new zone.
   if (!Clock::isValidEpoch(now)) return;
-  AutomationRecomputeContext ctx{now, 0, 0, true};
+  AutomationRecomputeContext ctx{now, 0, 0, true, false};
   String error;
   const AutomationsMutateResult result = mutateAutomationsJson(
       "automation.zone", automationRecomputeMutation, &ctx, kAutomationsMutateNotify, error);
@@ -4156,6 +4409,20 @@ void automationZoneChanged() {
     logSystemEvent("AUTO", "time zone changed; next runs not recomputed: %s", error.c_str());
   }
   // A missing file (no automations) is ReadFailed: nothing to recompute.
+  notifyAutomationScheduler();
+}
+
+void automationClockClamp() {
+  const time_t now = time(nullptr);
+  if (!Clock::isValidEpoch(now)) return;
+  AutomationRecomputeContext ctx{now, 0, 0, false, true};
+  String error;
+  (void)mutateAutomationsJson("automation.clamp", automationRecomputeMutation, &ctx,
+                              kAutomationsMutateNotify, error);
+  // Short intervals keep their next run in RAM only.
+  taskENTER_CRITICAL(&sVolatileScheduleMux);
+  sVolatileSchedule.clampTo(now);
+  taskEXIT_CRITICAL(&sVolatileScheduleMux);
   notifyAutomationScheduler();
 }
 
@@ -5583,18 +5850,26 @@ static void schedulerTickMinute() {
     // running an llm command) would otherwise re-fire on every tick, each
     // cycle costing command execution and possibly a flash write. Cap each
     // automation to one EVENT fire per 2s window; clock fires are unaffected.
+    // Only a slot whose window has passed is reused: with every slot inside
+    // its window, an automation that has none sits this event out, so the cap
+    // holds however many automations fire. One slot per automation the store
+    // can hold (kAutomationsMax), so none is left without one.
     if (eventDue) {
-      static constexpr int EVT_COOLDOWN_SLOTS = 16;
+      static constexpr int EVT_COOLDOWN_SLOTS = kAutomationsCacheMax;
       static constexpr uint32_t EVT_COOLDOWN_MS = 2000;
-      static long sEvtFireId[EVT_COOLDOWN_SLOTS] = {};
-      static uint32_t sEvtFireMs[EVT_COOLDOWN_SLOTS] = {};
-      static int sEvtFireNext = 0;
+      EXT_RAM_BSS_ATTR static long sEvtFireId[EVT_COOLDOWN_SLOTS];
+      EXT_RAM_BSS_ATTR static uint32_t sEvtFireMs[EVT_COOLDOWN_SLOTS];
       uint32_t nowMs = millis();
       int slot = -1;
+      int freeSlot = -1;
       for (int i = 0; i < EVT_COOLDOWN_SLOTS; i++) {
         if (sEvtFireId[i] == id) { slot = i; break; }
+        if (freeSlot < 0 && (sEvtFireId[i] == 0 || (nowMs - sEvtFireMs[i]) >= EVT_COOLDOWN_MS)) {
+          freeSlot = i;
+        }
       }
-      if (slot >= 0 && (nowMs - sEvtFireMs[slot]) < EVT_COOLDOWN_MS) {
+      const bool held = slot >= 0 ? (nowMs - sEvtFireMs[slot]) < EVT_COOLDOWN_MS : freeSlot < 0;
+      if (held) {
         eventDue = false;
         DEBUG_AUTOMATIONSF("[autos] id=%ld event fire suppressed (cooldown)", id);
         if (automationLogActive()) {
@@ -5602,10 +5877,9 @@ static void schedulerTickMinute() {
           snprintf(cdBuf, sizeof(cdBuf), "Event automation skipped: ID=%ld event cooldown (2s)", id);
           appendAutoLogEntry("AUTO_SKIP", cdBuf);
         }
-      } else if (eventDue) {
+      } else {
         if (slot < 0) {
-          slot = sEvtFireNext;
-          sEvtFireNext = (sEvtFireNext + 1) % EVT_COOLDOWN_SLOTS;
+          slot = freeSlot;
           sEvtFireId[slot] = id;
         }
         sEvtFireMs[slot] = nowMs;

@@ -376,6 +376,10 @@
           + '<input type="text" class="input-fit input-l" id="fp-' + mac + '" placeholder="/path/to/file.ext or select from explorer" style="padding:8px;border:1px solid var(--border);border-radius:4px;background:var(--panel-bg);color:var(--panel-fg)">'
           + '<small style="color:var(--panel-fg);font-size:0.85em">Click a file in the explorer above or enter path manually</small>'
           + '</div>'
+          + '<div class="input-group" style="margin-bottom:10px">'
+          + '<input type="text" id="sfu-' + mac + '" placeholder="Username on the receiver (empty: bond partner)" style="flex:1">'
+          + '<input type="password" id="sfp-' + mac + '" placeholder="Password" style="flex:1">'
+          + '</div>'
           + '<button class="btn message-action-btn" onclick="doSendFile(\'' + mac + '\')">Send File</button>'
           + '<div id="fstat-' + mac + '" style="margin-top:8px;padding:8px;border-radius:4px;font-size:0.9em;color:var(--panel-fg)">Select a file from the explorer or enter a file path manually</div>'
           + '</div>'
@@ -630,6 +634,18 @@
         alert('Enter a file path or select a file from the explorer'); 
         return; 
       }
+      // With a login (an account on the receiver) any mesh device takes the
+      // file, up to 1 MB per sender; with both fields empty only the bond
+      // partner does (up to 4 MB), so that form is sent without one.
+      const u = (hw.$('sfu-' + mac) || {}).value || '';
+      const p = (hw.$('sfp-' + mac) || {}).value || '';
+      if (!u !== !p) { alert('Enter both a username and password for the receiving device, or leave both empty to send to your bond partner'); return; }
+      let cred = '';
+      if (u) {
+        cred = window.espnowPeerCred(u, p);
+        if (cred === null) { alert(window.ESPNOW_PEER_CRED_UNSENDABLE); return; }
+        cred = ' ' + cred;
+      }
       
       const statDiv = hw.$('fstat-' + mac);
       const filename = path.split('/').pop();
@@ -644,7 +660,7 @@
       // Also show in message log
       appendLogLine('log-' + mac, 'SENT', 'Sending file: ' + filename, 'sending');
       
-      hw.postFormText('/api/cli', { cmd: 'espnowsendfile ' + mac + ' "' + path + '"' })
+      hw.postFormText('/api/cli', { cmd: 'espnowsendfile ' + mac + cred + ' "' + path + '"' })
         .then(t=>{
           // The reply starts with its word (1.0 step 7): "Stored" (the
           // receiver checked and stored the file), "Unknown" (no answer from
@@ -743,6 +759,8 @@
         fileInput.style.display = 'block';
         hw.hide(messageLog);
         if (btnFile) btnFile.classList.add('interact-tab-active');
+        // The receiver login starts empty: empty sends the bond-partner form
+        // (no 1 MB push cap); a filled login makes it a capped push.
         // Initialize file browser when file mode is selected
         if (typeof window.initializeFileBrowser === 'function') {
           setTimeout(function() { window.initializeFileBrowser(mac); }, 100);

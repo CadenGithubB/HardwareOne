@@ -109,12 +109,15 @@ CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 
 # LWIP - raise the global BSD socket pool. The HTTPS server uses 8 client
 # sockets (WebServer_Server.cpp) and esp_http_server requires
-# LWIP_MAX_SOCKETS >= max_open_sockets + 3 (listener + 2 control), i.e. >= 11;
-# 16 leaves headroom for MQTT-over-TLS / SNTP / mDNS. Each extra slot is only a
-# few hundred bytes of internal DRAM (netconn + recvmbox); the heavy per-session
-# TLS content buffers live in PSRAM via CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC below.
+# LWIP_MAX_SOCKETS >= max_open_sockets + 3 (listener + 2 control), i.e. >= 11.
+# While HTTPS runs, the port 80 redirect server holds a listener, a control
+# socket and a client (about 3 more), so the two servers take about 14. 20
+# leaves room for the clients (MQTT-over-TLS, LLM HTTPS, OTA pulls, SNTP, mDNS,
+# UDP probes). Each extra slot is only a few hundred bytes of internal DRAM
+# (netconn + recvmbox); the heavy per-session TLS content buffers live in PSRAM
+# via CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC below.
 # (CONFIG_LWIP_MAX_ACTIVE_TCP already defaults to 16, which covers 8 sockets.)
-CONFIG_LWIP_MAX_SOCKETS=16
+CONFIG_LWIP_MAX_SOCKETS=20
 
 # LWIP - TCP window and send buffer at 8 segments (default 4 = 5760 bytes).
 # These are ceilings, not reservations: memory is used only while a transfer
@@ -136,6 +139,11 @@ CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
 CONFIG_LWIP_SNTP_MAX_SERVERS=3
 CONFIG_LWIP_SNTP_MAXIMUM_STARTUP_DELAY=100
 
+# Wi-Fi driver config in RAM only: with NVS on, every esp_wifi_set_config also
+# wrote the station SSID and PSK in plaintext to nvs.net80211, outside the
+# sealed saved-network list the firmware reconnects from. Matches the updater.
+CONFIG_ESP_WIFI_NVS_ENABLED=n
+
 # mbedTLS - allocate TLS buffers from PSRAM instead of internal DRAM
 # Each TLS session needs ~40-50KB; internal DRAM is too scarce for multiple sessions
 # CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC is not set
@@ -148,6 +156,27 @@ CONFIG_ESP_TLS_SERVER_SESSION_TICKETS=y
 
 # Don't keep peer certificate after handshake (no mutual TLS, saves RAM per session)
 # CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE is not set
+
+# Certificate validity dates are checked. Both TLS clients (the LLM HTTP
+# client and MQTT) decide the dates in System_TlsTrust.cpp against the
+# confirmed clock and skip them while it is not set, so a dark boot still
+# connects. That needs CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y (#error otherwise).
+CONFIG_MBEDTLS_HAVE_TIME_DATE=y
+
+# Forward-secret key exchange only (ECDHE-ECDSA / ECDHE-RSA; DHE is off with
+# MBEDTLS_DHM_C's default): no static RSA or static ECDH, whose recorded
+# sessions open once the server key is read. RSA stays for certificates and
+# signatures. CBC suites stay: ESP-IDF defines MBEDTLS_CIPHER_MODE_CBC in
+# esp_config.h with no option, and Wi-Fi's crypto uses AES-CBC.
+# CONFIG_MBEDTLS_KEY_EXCHANGE_RSA is not set
+# CONFIG_MBEDTLS_KEY_EXCHANGE_ECDH_ECDSA is not set
+# CONFIG_MBEDTLS_KEY_EXCHANGE_ECDH_RSA is not set
+
+# No curves below 256 bits for ECDHE or certificates.
+# CONFIG_MBEDTLS_ECP_DP_SECP192R1_ENABLED is not set
+# CONFIG_MBEDTLS_ECP_DP_SECP224R1_ENABLED is not set
+# CONFIG_MBEDTLS_ECP_DP_SECP192K1_ENABLED is not set
+# CONFIG_MBEDTLS_ECP_DP_SECP224K1_ENABLED is not set
 
 # IRAM savings - disable IRAM placement for non-critical drivers
 # CONFIG_GDMA_CTRL_FUNC_IN_IRAM is not set

@@ -113,7 +113,7 @@ endif()
 # whenever a change under updater/ (or the hw1_ota_protocol code the updater
 # links) alters recovery behaviour. Core X.Y.Z only; the
 # board's +suffix is appended below.
-set(HW1_UPDATER_SEMVER "1.1.0")
+set(HW1_UPDATER_SEMVER "1.2.0")
 if(NOT HW1_UPDATER_SEMVER MATCHES "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$")
     message(FATAL_ERROR
         "HW1_UPDATER_SEMVER '${HW1_UPDATER_SEMVER}' must be a plain X.Y.Z")

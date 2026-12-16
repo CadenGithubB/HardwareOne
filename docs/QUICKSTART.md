@@ -1,4 +1,4 @@
-# HardwareOne v1.0.0 - Quick Start Guide
+# HardwareOne v1.1.0 - Quick Start Guide
 
 This guide will help you get up and running with Hardware One.
 
@@ -127,7 +127,9 @@ python3 tools/build_config.py new
 
 It needs Python and a host C++ compiler, not the ESP-IDF environment. On and off in its lists are what the firmware will really have for your board: the setup evaluates `components/hardwareone/System_BuildConfig.h` with your choices, turns on what an item needs, and shows the header's own reason when a combination is refused. `python3 tools/build_config.py list configurations` shows the saved configurations that come with the repository; [`configurations/README.md`](../configurations/README.md) describes them and the setup in full.
 
-Three features are off unless you choose them, on every board: **HTTPS for the web interface**, the **Bonded pair** and the **Assistant** (the LLM, with its answer sources: over HTTP, from a Raspberry Pi, or a small model on the board). A build from a board's defaults has none of them. Turn them on in the setup (groups Network and Assistant); the saved configurations that use them say so in their files.
+Two features are off unless you choose them, on every board: the **Bonded pair** and the **Assistant** (the LLM, with its answer sources: over HTTP, from a Raspberry Pi, or a small model on the board). A build from a board's defaults has neither. Turn them on in the setup (groups Network and Assistant); the saved configurations that use them say so in their files.
+
+**HTTPS for the web interface** is compiled in on every board's defaults except `feather_esp32_v2` (the checked-in deployments leave it out too), but it stays off until an admin sets `httpsenabled 1`; until then the web UI is plain HTTP. With it on, port 80 only redirects to HTTPS, and if HTTPS cannot start the web UI stays off (fix it from serial or the OLED) instead of falling back to plain HTTP. See [HTTPS](USERGUIDE.md#https).
 
 Skip this step to build a board with its defaults, or to build one of the saved configurations as it is.
 

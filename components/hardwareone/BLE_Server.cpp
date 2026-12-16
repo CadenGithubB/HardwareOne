@@ -164,9 +164,9 @@ static hw1console::Slot sBleConsoleLogged;
 // The slot's connection id (-1: none), mirrored for the lock-free link-event
 // check (bleConsoleLinkEventMayMatter). Written with sBleConsoleAttach.
 static std::atomic<int> sBleConsoleSlotConnId{-1};
-// Client host only: directed posts admitted under the lifecycle lock and made
-// after it is released (bleRawNotifyToSession). The host teardown waits for
-// them to land before the host stops.
+// Directed posts admitted under the lifecycle lock and made after it is
+// released (bleRawNotifyToSession). The host teardown and deinitBluetooth wait
+// for them to land before the stack stops.
 static std::atomic<int> sBleConsoleSendsInFlight{0};
 // Who holds gBleState (phone link v2): the server role, the client host's
 // command service and the phone pipe, whose console row lives there. Under the
@@ -2487,6 +2487,9 @@ bool deinitBluetooth() {
   // ESP32 BLE doesn't have a clean disconnect API like NimBLE
   // Just deinit the device
   sBleGattsIf.store(ESP_GATT_IF_NONE, std::memory_order_release);
+  // A send admitted before the epochs closed may still be posting with the
+  // lock released (bleRawNotifyToSession): it lands before the stack stops.
+  while (sBleConsoleSendsInFlight.load() > 0) vTaskDelay(1);
   BLEDevice::setCustomGattsHandler(nullptr);
   const BluetoothHalShutdownResult deinitResult = bluetoothHalDeinit();
   if (!deinitResult.success) {
@@ -2993,15 +2996,15 @@ bool bleRawNotifyToSession(uint16_t connId,
       if (!gate) {
         lastError = ESP_FAIL;  // the gate is busy: retried below like congestion
       } else {
-        // The client host posts after releasing the lifecycle mutex:
+        // The post is made after the lifecycle mutex is released:
         // esp_ble_gatts_send_indicate waits forever for room on BTC_TASK's
-        // queue, which there carries every link, and BTC_TASK takes this mutex
-        // for the phone's writes and link events, so a post holding it could
-        // stop every link. The epoch is still checked under the mutex; a frame
-        // that lands on a reused id after it is ciphertext (Secure Channel
-        // only), as one queued behind that id's link events could be anyway.
-        // The host teardown waits for the post (sBleConsoleSendsInFlight).
-        const bool unlocked = gate.gated();
+        // queue, and BTC_TASK takes this mutex for link events and the phone's
+        // writes, so a post holding it could stop every link. The epoch is
+        // still checked under the mutex; a frame that lands on a reused id
+        // after it could land there as well when queued behind that id's link
+        // events, and is ciphertext (the console serves the Secure Channel
+        // only). Teardown (host and server) waits for the post
+        // (sBleConsoleSendsInFlight).
         esp_gatt_if_t gattsIf = 0;
         uint16_t handle = 0;
         {
@@ -3016,30 +3019,17 @@ bool bleRawNotifyToSession(uint16_t connId,
           if (liveIf == ESP_GATT_IF_NONE) return false;
           gattsIf = static_cast<esp_gatt_if_t>(liveIf);
           handle = sCmdResponseChar->getHandle();
-
-          if (unlocked) {
-            sBleConsoleSendsInFlight.fetch_add(1);
-          } else {
-            // Unlike BLECharacteristic::notify(), this queues only to connId.
-            // Server mode keeps the lifecycle mutex through the IDF admission
-            // call so disconnect/slot reuse is ordered either before this send
-            // (drop) or after it (old peer).
-            lastError = esp_ble_gatts_send_indicate(
-                gattsIf, connId, handle, len,
-                reinterpret_cast<uint8_t*>(const_cast<char*>(data)), false);
-            if (lastError == ESP_OK && gBleState) gBleState->responsesSent++;
-          }
+          sBleConsoleSendsInFlight.fetch_add(1);
         }
-        if (unlocked) {
-          lastError = esp_ble_gatts_send_indicate(
-              gattsIf, connId, handle, len,
-              reinterpret_cast<uint8_t*>(const_cast<char*>(data)), false);
-          if (lastError == ESP_OK) {
-            BleLifecycleGuard lifecycle;
-            if (lifecycle && gBleState) gBleState->responsesSent++;
-          }
-          sBleConsoleSendsInFlight.fetch_sub(1);
+        // Unlike BLECharacteristic::notify(), this queues only to connId.
+        lastError = esp_ble_gatts_send_indicate(
+            gattsIf, connId, handle, len,
+            reinterpret_cast<uint8_t*>(const_cast<char*>(data)), false);
+        if (lastError == ESP_OK) {
+          BleLifecycleGuard lifecycle;
+          if (lifecycle && gBleState) gBleState->responsesSent++;
         }
+        sBleConsoleSendsInFlight.fetch_sub(1);
         if (lastError == ESP_OK) gate.sent();
       }
     }
@@ -4123,9 +4113,20 @@ static const char* cmd_blesecret(const String& argsInput) {
     snprintf(buf, sizeof(buf), "Error: passphrase must %s (>=10 with upper, lower, digit, symbol).", need);
     return buf;
   }
+  const bool changed = gSettings.bleSecureChannelSecret != a;
   setSetting(gSettings.bleSecureChannelSecret, a);
   bleScInvalidatePsk();
   bleScWarmPsk();  // derive PSK now (cmd_exec task, big stack) so BTC_TASK handshake doesn't
+  // Channels opened under the old passphrase end (server and client host), so
+  // nobody keeps a session the new one would refuse.
+  if (changed && bleConsoleMode() != hw1console::Mode::Off) {
+    const int dropped = bleDisconnectAppClients();
+    if (ensureDebugBuffer()) {
+      snprintf(getDebugBuffer(), 1024,
+               "Secret set; %d app client(s) disconnected. Enter the SAME passphrase in the app.", dropped);
+      return getDebugBuffer();
+    }
+  }
   return "Secret set. Enter the SAME passphrase in the app.";
 }
 

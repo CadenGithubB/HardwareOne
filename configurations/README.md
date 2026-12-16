@@ -35,25 +35,29 @@ Each file carries that line as its `title` and `summary`; the lists and the guid
 The other boards (Feather ESP32 V2, Waveshare ESP32-P4 Touch LCD 5) have no saved
 configuration: the guided setup starts them from the board's defaults.
 
-**Off unless chosen (since 2026-11-20).** HTTPS for the web interface, the bonded pair and the
-assistant (with its three answer sources) are off in the shared defaults of
-`System_BuildConfig.h`. A build from a board's defaults alone has none of them; the guided setup
-offers each under its plain name (groups Network and Assistant), starting at off. The saved
-configurations above were not changed by this: each one that had HTTPS, the bonded pair or the
-assistant through the old defaults now writes the switch itself (`ENABLE_HTTPS`,
-`ENABLE_BONDED_MODE`, `ENABLE_LLM_BACKEND`, `ENABLE_LLM_SOURCE_ONBOARD`, `ENABLE_LLM_SOURCE_CM5`
-in the three QT Py and five XIAO files), and all thirteen resolve to the same features as before
-(`xiao-status-sign`, added on 2026-11-22, writes HTTPS on and the others off).
-The five P4X-EYE configurations already had them off or written, in the file or in
-`boards/p4x_eye.features.h`.
+**Off unless chosen (since 2026-11-20).** The bonded pair and the assistant (with its three
+answer sources) are off in the shared defaults of `System_BuildConfig.h`. A build from a board's
+defaults alone has neither; the guided setup offers each under its plain name (groups Network and
+Assistant), starting at off. The saved configurations that use them write the switch themselves
+(`ENABLE_BONDED_MODE`, `ENABLE_LLM_BACKEND`, `ENABLE_LLM_SOURCE_ONBOARD`, `ENABLE_LLM_SOURCE_CM5`).
+
+**HTTPS is compiled in, but off at run time.** `ENABLE_HTTPS` is on in the shared defaults, so
+every board's defaults and every saved configuration that does not set it to `0` have it,
+`p4x_eye` included; `feather_esp32_v2` (IRAM too small) and the checked-in deployments
+(`deployments/`) leave it out. Compiled in is not
+turned on: the web UI stays plain HTTP until an admin sets `httpsenabled 1`. With it on, port 80
+only redirects to HTTPS, and a failed HTTPS start leaves the web UI off (fix it from serial or
+the OLED) rather than falling back to plain HTTP. See
+[HTTPS in the user guide](../docs/USERGUIDE.md#https).
 
 A configuration of your own that was saved before 2026-11-20 is not covered: a saved file holds
 only what differs from the defaults, so one that had these features through the old defaults
 builds without them now, and nothing warns. To keep them, add the switches to its `features`
-(`"ENABLE_HTTPS": 1`, `"ENABLE_BONDED_MODE": 1`, `"ENABLE_LLM_BACKEND": 1` with at least one
+(`"ENABLE_BONDED_MODE": 1`, `"ENABLE_LLM_BACKEND": 1` with at least one
 `ENABLE_LLM_SOURCE_*`), for example with
-`python3 tools/build_config.py edit <name> --set ENABLE_HTTPS=1`. A device rebuilt without HTTPS
-serves plain HTTP even with `httpsenabled` saved, so an `https://` bookmark stops working.
+`python3 tools/build_config.py edit <name> --set ENABLE_BONDED_MODE=1`. A device rebuilt with
+`ENABLE_HTTPS` set to `0` serves plain HTTP even with `httpsenabled` saved, so an `https://`
+bookmark stops working.
 
 Add `--wdt-soak` to `tools/build_board.sh` (for example
 `tools/build_board.sh xiao_s3 --config xiao-default --wdt-soak`, or

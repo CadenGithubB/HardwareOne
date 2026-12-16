@@ -338,7 +338,13 @@ bool sseWrite(httpd_req_t* req, const char* chunk);
 esp_err_t handleEvents(httpd_req_t* req);
 
 // HTTP server management
+// With httpsEnabled the server is HTTPS (plus a port 80 redirect) or off; it
+// never falls back to plain HTTP. After a start that left it off,
+// webServerStartFailure() names why (null when it started or was not tried).
 void startHttpServer();
+const char* webServerStartFailure();
+// True while the port 80 redirect to HTTPS is up (it runs only beside HTTPS).
+bool webHttpsRedirectRunning();
 
 // HTTP streaming helpers
 esp_err_t streamChunkC(httpd_req_t* req, const char* s);
@@ -357,6 +363,8 @@ inline SessionEntry* gSessions = nullptr;
 inline LogoutReason* gLogoutReasons = nullptr;
 inline String gBootId;
 inline void startHttpServer() {}
+inline const char* webServerStartFailure() { return nullptr; }
+inline bool webHttpsRedirectRunning() { return false; }
 inline void getClientIp(httpd_req_t*, String& ipOut) { ipOut = "0.0.0.0"; }
 inline void getClientIp(httpd_req_t*, char* ipBuf, size_t bufSize) { if (bufSize > 0) ipBuf[0] = '\0'; }
 inline String getCookieSid(httpd_req_t*) { return ""; }

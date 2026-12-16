@@ -273,6 +273,18 @@ if(HW1_WDT_SOAK)
     message(STATUS "Task-watchdog SOAK build: ${HW1_WDT_SOAK_DEFAULTS}")
 endif()
 
+# Opt-in flash + NVS encryption (ARTEX #35). OFF for every ordinary build. When
+# ON, config/sdkconfig.security_fe.defaults (and its .esp32 delta, which IDF
+# picks up by target) is layered after the board and policy files. The first
+# boot of such an image burns eFuses, so cmake/HW1Encrypted.cmake (checked
+# after the layout is known, below) refuses it outside a directory ending in
+# -encrypted, on OTA layouts, deployments, feathers3_fe and the P4 boards.
+# tools/build_board.sh <board> --encrypted is the supported way in.
+option(HW1_ENCRYPTED "Flash + NVS encryption (Development mode); first boot burns eFuses" OFF)
+set(HW1_ENCRYPTED_DEFAULTS "${CMAKE_CURRENT_SOURCE_DIR}/config/sdkconfig.security_fe.defaults")
+# Every configure needs this file: commit it with the config/sdkconfig.security_fe.* overlays.
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/HW1Encrypted.cmake")
+
 # --- 3. Partition table selection ---
 #
 # The CSVs under partitions/ are the only source of partition offsets and
@@ -416,6 +428,16 @@ if(_ota_layout)
             "this configure resolved target='${_inferred_target}' "
             "flash='${_flash_size}'.")
     endif()
+endif()
+
+# The ordinary/encrypted split stays out of hw1-layout-mode.txt (idf_ext.py
+# reads any mode it does not know as a recovery layout); the directory name
+# carries it instead, checked both ways.
+hw1_encrypted_check_build("${CMAKE_BINARY_DIR}" "${_sdkconfig}" "${HW1_ENCRYPTED_DEFAULTS}"
+    "${HW1_ENCRYPTED}" "${_inferred_target}" "${_hw_board}" "${_ota_layout}"
+    "${HW1_DEPLOYMENT_ACTIVE}")
+if(HW1_ENCRYPTED)
+    message(STATUS "Flash + NVS encryption build: ${HW1_ENCRYPTED_DEFAULTS}")
 endif()
 
 # A CMake build directory must never change between the ordinary and recovery-
@@ -716,6 +738,17 @@ if(_board_file)
         list(APPEND SDKCONFIG_DEFAULTS "${_ota_key_defaults}")
     endif()
 
+    # After the board file, so its 0x8000 table and FE/NVS =n pins give way.
+    set(_encrypted_target_defaults "${HW1_ENCRYPTED_DEFAULTS}.${_inferred_target}")
+    if(HW1_ENCRYPTED)
+        list(APPEND SDKCONFIG_DEFAULTS "${HW1_ENCRYPTED_DEFAULTS}")
+        # IDF layers the .<target> delta itself; list it only as an input.
+        if(EXISTS "${_encrypted_target_defaults}")
+            set_property(DIRECTORY APPEND PROPERTY
+                CMAKE_CONFIGURE_DEPENDS "${_encrypted_target_defaults}")
+        endif()
+    endif()
+
     # The watchdog soak overlay goes last so it wins over the OTA layout's
     # 5 s panic and over any preset.
     if(HW1_WDT_SOAK)
@@ -751,6 +784,12 @@ if(_board_file)
             list(APPEND _sdk_reconcile_files "${_board_ota_file}")
         endif()
         list(APPEND _sdk_reconcile_files ${_sdk_policy_files})
+        if(HW1_ENCRYPTED)
+            list(APPEND _sdk_reconcile_files "${HW1_ENCRYPTED_DEFAULTS}")
+            if(EXISTS "${_encrypted_target_defaults}")
+                list(APPEND _sdk_reconcile_files "${_encrypted_target_defaults}")
+            endif()
+        endif()
         if(HW1_WDT_SOAK)
             list(APPEND _sdk_reconcile_files "${HW1_WDT_SOAK_DEFAULTS}")
         endif()
@@ -931,9 +970,9 @@ hw1_managed_components_stamp("${_hw1_dependencies_lock}"
     "${_hw1_managed_components_stamp}" PRE_SYNC)
 
 if(_ota_layout)
-    set(PROJECT_VER "1.0.0+${_ota_version_suffix}")
+    set(PROJECT_VER "1.1.0+${_ota_version_suffix}")
 else()
-    set(PROJECT_VER "1.0.0")
+    set(PROJECT_VER "1.1.0")
 endif()
 project(hardwareone-idf)
 hw1_managed_components_stamp("${_hw1_dependencies_lock}"
@@ -953,6 +992,13 @@ if(HW1_BOARD_FEATURE_FILE)
     target_compile_definitions(${_hw1_app_component} PRIVATE
         HW1_BOARD_CONFIG_HEADER="${HW1_BOARD_FEATURE_FILE}")
 endif()
+
+# lwIP's SNTP client takes any 48-byte reply that reaches its port by default
+# (SNTP_CHECK_RESPONSE 0), so anyone on the LAN can set the clock. 2: only a
+# reply from the server asked, carrying the originate timestamp of the last
+# request. sntp_opts.h defines it only when it is not already defined.
+idf_component_get_property(_hw1_lwip_component lwip COMPONENT_LIB)
+target_compile_definitions(${_hw1_lwip_component} PRIVATE SNTP_CHECK_RESPONSE=2)
 if(HW1_FEATURE_CONFIG_FILE)
     target_compile_definitions(${_hw1_app_component} PRIVATE
         HW1_FEATURE_CONFIG_HEADER="${HW1_FEATURE_CONFIG_FILE}")
@@ -966,6 +1012,40 @@ if(HW1_WDT_SOAK)
     target_compile_definitions(${_hw1_app_component} PRIVATE HW1_WDT_SOAK=1)
     target_compile_definitions(${_hw1_main_component} PRIVATE HW1_WDT_SOAK=1)
 endif()
+
+# Flash encryption only ever comes from the opt-in overlay, feathers3_fe, or a
+# deployment that declares it: a value left by menuconfig or -D would otherwise
+# give an image whose first boot burns eFuses on a board nobody meant to encrypt.
+if(HW1_ENCRYPTED)
+    hw1_encrypted_check_resolved("${_partitions_src}")
+    message(WARNING
+        "Flash + NVS encryption build: the first boot on a never-encrypted chip "
+        "BURNS EFUSES AND ENCRYPTS THE FLASH IRREVERSIBLY. Reflash it later with "
+        "encrypted-flash / encrypted-app-flash only.")
+elseif(CONFIG_SECURE_FLASH_ENC_ENABLED AND
+       NOT _hw_board STREQUAL "feathers3_fe" AND
+       NOT HW1_DEPLOYMENT_FLASH_ENCRYPTION STREQUAL "1")
+    message(FATAL_ERROR
+        "CONFIG_SECURE_FLASH_ENC_ENABLED is on in ${_sdkconfig} without the opt-in. "
+        "Use tools/build_board.sh ${_hw_board} --encrypted (its own build directory) "
+        "or turn it off in menuconfig.")
+endif()
+# Owner decision for ARTEX #35: a warning, not an error, on every plain build.
+if(NOT CONFIG_SECURE_FLASH_ENC_ENABLED OR NOT CONFIG_NVS_ENCRYPTION)
+    # --encrypted is refused on these (cmake/HW1Encrypted.cmake), so do not suggest it.
+    if(_ota_layout OR HW1_DEPLOYMENT_ACTIVE)
+        string(CONCAT _encryption_hint "there is no encrypted variant for this layout "
+            "(the encrypted recovery-OTA FeatherS3 is HW_BOARD=feathers3_fe)")
+    elseif(CONFIG_IDF_TARGET STREQUAL "esp32s3" OR CONFIG_IDF_TARGET STREQUAL "esp32")
+        set(_encryption_hint "opt in with tools/build_board.sh <board> --encrypted (docs/BOARD_SWITCHING.md)")
+    else()
+        set(_encryption_hint "no encrypted build option for ${CONFIG_IDF_TARGET} yet")
+    endif()
+    message(WARNING
+        "Flash/NVS encryption is off: stored credentials can be read from this "
+        "board's flash; ${_encryption_hint}. See SECURITY.md.")
+endif()
+
 if(HW1_DEPLOYMENT_ACTIVE)
     target_compile_definitions(${_hw1_app_component} PRIVATE
         HW1_DEPLOYMENT_CONFIG_HEADER="${HW1_DEPLOYMENT_FEATURE_FILE}"
@@ -1030,15 +1110,15 @@ endfunction()
 # littlefs_create_partition_image() defines a plaintext `littlefs-flash`
 # unconditionally. esptool_py_flash_target_image() decides encryption solely from
 # CONFIG_SECURE_FLASH_ENCRYPTION_MODE_DEVELOPMENT — it never consults the
-# partition CSV — so on feathers3_fe the plaintext target would write an
-# unencrypted image into a partition the device reads through the flash
-# encryption engine, i.e. silent corruption. Refuse it there. This gate is
-# board-driven (flash encryption), not layout-driven, which is the other reason
-# it belongs at this scope.
+# partition CSV — so on feathers3_fe and --encrypted builds the plaintext
+# target would write an unencrypted image into a partition the device reads
+# through the flash encryption engine, i.e. silent corruption. Refuse it there.
+# This gate is driven by flash encryption, not the layout, which is the other
+# reason it belongs at this scope.
 if(CONFIG_SECURE_FLASH_ENCRYPTION_MODE_DEVELOPMENT)
     add_custom_target(hw1-plaintext-littlefs-refused
         COMMAND ${CMAKE_COMMAND} -E echo
-            "Refusing plaintext littlefs programming on feathers3_fe; use encrypted-littlefs-flash"
+            "Refusing plaintext littlefs programming on a flash-encrypted build; use encrypted-littlefs-flash"
         COMMAND ${CMAKE_COMMAND} -E false
         USES_TERMINAL)
     add_dependencies(littlefs-flash hw1-plaintext-littlefs-refused)

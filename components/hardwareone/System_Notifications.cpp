@@ -165,6 +165,10 @@ static NotifRule notifDefaultRuleFor(uint8_t kind) {
     // notification centre is the local record.
     case SYSEVT_HEAP_LOW:             return {(uint8_t)(NSINK_QUEUE | NSINK_TOAST), 2, 3000, 600000};
     case SYSEVT_FS_LOW_SPACE:         return {(uint8_t)(NSINK_QUEUE | NSINK_TOAST), 2, 3000, 600000};
+    // HTTPS on but not startable: the web UI is off. No banner: the start path
+    // shows its own OLED toast with the fix. Every WiFi join retries the start,
+    // hence the 10-minute cooldown on the interrupt sinks.
+    case SYSEVT_HTTPS_START_FAILED:   return {(uint8_t)(NSINK_QUEUE | NSINK_TOAST), 3, 4000, 600000};
     // EVT-2 (owner: "toast, rate-limited"): faults that used to be event-only.
     // A queue row for every post, a toast at most once per cooldown. No OLED
     // banner. sd_write_failed is posted once per failure episode (the card is
@@ -541,6 +545,7 @@ uint8_t notifKindTier(uint8_t kind) {
     case SYSEVT_OTA_ROLLED_BACK:
     case SYSEVT_OTA_STAGE_REJECTED:
     case SYSEVT_OTA_CREDENTIAL_CHANGED:
+    case SYSEVT_HTTPS_START_FAILED:
       return NTIER_ALERT;
     // VERBOSE — chatty/info; opt-in (stay in history unless you lower your floor
     // or force them on).

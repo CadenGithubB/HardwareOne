@@ -27,3 +27,14 @@
 
 #undef ENABLE_SPEAKER
 #define ENABLE_SPEAKER 1
+
+// --- Not used on this board --------------------------------------------------
+// No Raspberry Pi host: the board has no UART host link pins.
+#undef ENABLE_UART_HOST_LINK
+#define ENABLE_UART_HOST_LINK 0
+#undef ENABLE_RASPBERRY_PI_HOST_POWER
+#define ENABLE_RASPBERRY_PI_HOST_POWER 0
+#undef ENABLE_RASPBERRY_PI_HOST_FAN
+#define ENABLE_RASPBERRY_PI_HOST_FAN 0
+#undef ENABLE_LLM_SOURCE_CM5
+#define ENABLE_LLM_SOURCE_CM5 0

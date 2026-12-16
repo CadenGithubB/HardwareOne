@@ -8,6 +8,7 @@
 #include <stdio.h>
 
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -369,22 +370,39 @@ void otaSafetyLoopHeartbeat(bool coreHealthy) {
 }
 
 namespace {
+// Reads in 4 KB pieces (256-byte pieces took about 160 s over a blank 24 MB
+// partition) and lets other tasks run every 256 KB, so a long scan no longer
+// starves the idle task into task-watchdog dumps.
 bool partitionViewAllFF(const esp_partition_t* part, bool rawView) {
-  uint8_t buf[256];
-  for (size_t off = 0; off < part->size; off += sizeof(buf)) {
-    const size_t chunk = (part->size - off) < sizeof(buf) ? (part->size - off) : sizeof(buf);
+  uint8_t small[256];
+  constexpr size_t kLarge = 4096;
+  uint8_t* large = static_cast<uint8_t*>(heap_caps_malloc(kLarge, MALLOC_CAP_DEFAULT));
+  uint8_t* buf = large ? large : small;
+  const size_t bufSize = large ? kLarge : sizeof(small);
+  const bool mayYield = xTaskGetSchedulerState() == taskSCHEDULER_RUNNING && !xPortInIsrContext();
+  bool blank = true;
+  size_t sinceYield = 0;
+  for (size_t off = 0; blank && off < part->size; off += bufSize) {
+    const size_t chunk = (part->size - off) < bufSize ? (part->size - off) : bufSize;
     const esp_err_t err = rawView ? esp_partition_read_raw(part, off, buf, chunk)
                                   : esp_partition_read(part, off, buf, chunk);
     if (err != ESP_OK) {
       ESP_LOGE(kTag, "blank-probe %s read of '%s' failed at offset %u; assuming data present",
                rawView ? "raw" : "decrypted", part->label, (unsigned)off);
-      return false;
+      blank = false;
+      break;
     }
     for (size_t i = 0; i < chunk; ++i) {
-      if (buf[i] != 0xFF) return false;
+      if (buf[i] != 0xFF) { blank = false; break; }
+    }
+    sinceYield += chunk;
+    if (mayYield && sinceYield >= 256 * 1024) {
+      sinceYield = 0;
+      vTaskDelay(1);
     }
   }
-  return true;
+  heap_caps_free(large);
+  return blank;
 }
 }  // namespace
 

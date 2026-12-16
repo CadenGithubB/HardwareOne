@@ -271,6 +271,11 @@ CommandArgs::CommandArgs(const String& input) : raw_(input) {
   parse();
 }
 
+CommandArgs::~CommandArgs() {
+  secureClearString(raw_);
+  for (int i = 0; i < MAX_ARGS; i++) secureClearString(args_[i]);
+}
+
 void CommandArgs::parse() {
   int len = raw_.length();
   int pos = 0;

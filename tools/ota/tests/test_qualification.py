@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import pathlib
 import queue
@@ -175,11 +176,15 @@ class RecoveryTransportTests(unittest.TestCase):
             + body
         )
         transport = FakeByteTransport(raw)
-        client = RecoveryClient(transport, "recovery-secret")
+        client = RecoveryClient(transport, http_password="recovery-secret")
         self.assertEqual(client.status()["project"], "hw1-updater")
         request = transport.requests[0]
         self.assertIn(b"Authorization: Basic ", request)
         self.assertNotIn(b"recovery-secret", request)
+        # Basic auth carries user admin and the HTTP password, nothing else.
+        header = next(line for line in request.split(b"\r\n")
+                      if line.startswith(b"Authorization: Basic "))
+        self.assertEqual(base64.b64decode(header.split()[-1]), b"admin:recovery-secret")
 
     def test_parser_rejects_missing_or_incomplete_http(self) -> None:
         with self.assertRaises(NoHttpResponse):

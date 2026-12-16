@@ -12,9 +12,11 @@ extern "C" {
 #define HW1_OTA_NVS_SLOT_A_KEY "tx_a"
 #define HW1_OTA_NVS_SLOT_B_KEY "tx_b"
 /*
- * Recovery handoff credential: the application stores the recovery passphrase
- * under both keys (same value) and the updater reads both and requires them to
- * match; the updater's own PIN path writes both the same way.
+ * Recovery credential: two different secrets, 12..63 printable characters
+ * each. ap_pass is the recovery AP's WPA2 PSK and auth_token the HTTP Basic
+ * password (user admin). The app's otapin and the updater's setpsk/setpin
+ * write them; the updater raises its network only when both are valid and
+ * differ.
  */
 #define HW1_OTA_NVS_AP_PASS_KEY "ap_pass"
 #define HW1_OTA_NVS_AUTH_TOKEN_KEY "auth_token"

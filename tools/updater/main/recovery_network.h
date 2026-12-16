@@ -16,9 +16,10 @@ extern "C" {
  * when one grew past the other's buffer the console silently truncated. */
 #define STATUS_JSON_MAX 2048u
 
+/* Two different secrets, 12..63 printable characters each, no spaces. */
 typedef struct {
-    char ap_password[HW1_RECOVERY_CREDENTIAL_CAPACITY];
-    char auth_token[HW1_RECOVERY_CREDENTIAL_CAPACITY];
+    char ap_password[HW1_RECOVERY_CREDENTIAL_CAPACITY]; /* WPA2 PSK */
+    char auth_token[HW1_RECOVERY_CREDENTIAL_CAPACITY];  /* HTTP Basic password */
 } recovery_credentials_t;
 
 /* Live authentication-throttle counters for the /status document, so an

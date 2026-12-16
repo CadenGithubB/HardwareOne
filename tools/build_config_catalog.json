@@ -76,7 +76,7 @@
     {"switch": "CUSTOM_ENABLE_NET_HTTP", "group": "network", "title": "Web interface",
      "summary": "The browser interface served by the device.", "needs": ["CUSTOM_ENABLE_NET_WIFI"]},
     {"switch": "ENABLE_HTTPS", "group": "network", "title": "HTTPS for the web interface",
-     "summary": "TLS for the web interface, with a self-signed or uploaded certificate. Off unless chosen; without it the web interface is plain HTTP.", "needs": ["CUSTOM_ENABLE_NET_WIFI", "CUSTOM_ENABLE_NET_HTTP"]},
+     "summary": "TLS for the web interface, with a self-signed or uploaded certificate. Compiled in on board defaults (deployments leave it out), but off until an admin sets httpsenabled 1; then port 80 only redirects, and a failed HTTPS start leaves the web interface off.", "needs": ["CUSTOM_ENABLE_NET_WIFI", "CUSTOM_ENABLE_NET_HTTP"]},
     {"switch": "CUSTOM_ENABLE_NET_ESPNOW", "group": "network", "title": "ESP-NOW mesh",
      "summary": "Direct links to other Hardware One devices: pairing, messages and file transfer.", "needs": ["CUSTOM_ENABLE_NET_WIFI"]},
     {"switch": "ENABLE_BONDED_MODE", "group": "network", "title": "Bonded pair",

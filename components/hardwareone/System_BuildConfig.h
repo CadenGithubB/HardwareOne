@@ -109,13 +109,13 @@
 #endif
 
 // HTTPS: TLS-encrypted HTTP. Self-signed or uploaded certs in /system/certs/.
-// Runtime toggle: gSettings.httpsEnabled (admin can flip via web UI).
-// Auto-disabled if HTTP server is off.
-// Off unless chosen (since 2026-11-20): a build from these defaults serves
-// plain HTTP whatever httpsEnabled is saved. The guided setup
-// (tools/build_config.py new, "HTTPS for the web interface") or a saved
-// configuration turns it on.
-#define ENABLE_HTTPS            0
+// Compiled in by default (ARTEX #16, owner: opt-in only) but used only when an
+// admin sets gSettings.httpsEnabled, which defaults to off; until then the web
+// UI is plain HTTP. With it on, port 80 only redirects to 443, and a failed
+// HTTPS start leaves the web UI off (fix over serial/OLED), never plain HTTP.
+// Auto-disabled if the HTTP server (and so WiFi) is off. A board profile or
+// saved configuration short of flash sets it to 0.
+#define ENABLE_HTTPS            1
 
 // MQTT: Home Assistant integration via MQTT broker.
 // Auto-disabled if WiFi is off.

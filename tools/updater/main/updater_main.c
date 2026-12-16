@@ -544,13 +544,54 @@ static esp_err_t mount_littlefs_read_only(void)
     return err;
 }
 
+static void secure_zero(void *data, size_t size)
+{
+    volatile uint8_t *bytes = (volatile uint8_t *)data;
+    while (size-- != 0) {
+        *bytes++ = 0;
+    }
+}
+
+/* Each recovery secret is 12..63 printable ASCII characters without spaces,
+ * the same rule as the main app's otapin (which splits its two on a space). */
+static esp_err_t check_recovery_secret(const char *value)
+{
+    size_t length = strlen(value);
+    size_t i;
+    if (length < 12 || length > 63) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    for (i = 0; i < length; ++i) {
+        unsigned char c = (unsigned char)value[i];
+        if (c <= 0x20 || c > 0x7e) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    return ESP_OK;
+}
+
+/* out holds HW1_RECOVERY_CREDENTIAL_CAPACITY bytes and is zeroed on failure. */
+static esp_err_t read_recovery_secret(nvs_handle_t handle, const char *key,
+                                      char *out)
+{
+    size_t size = HW1_RECOVERY_CREDENTIAL_CAPACITY;
+    esp_err_t err = nvs_get_str(handle, key, out, &size);
+    if (err == ESP_OK) {
+        err = check_recovery_secret(out);
+    }
+    if (err != ESP_OK) {
+        secure_zero(out, HW1_RECOVERY_CREDENTIAL_CAPACITY);
+    }
+    return err;
+}
+
+/* ap_pass is the recovery AP's WPA2 PSK and auth_token the HTTP password; the
+ * network runs only when both are valid and differ, because the PSK reaches
+ * everyone who joins the AP and must not also authorize an upload. */
 static esp_err_t load_credentials(recovery_credentials_t *credentials)
 {
     nvs_handle_t handle;
-    size_t ap_size = HW1_RECOVERY_CREDENTIAL_CAPACITY;
-    size_t token_size = HW1_RECOVERY_CREDENTIAL_CAPACITY;
     esp_err_t err;
-    size_t i;
     if (!s_nvs_ready || credentials == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
@@ -559,34 +600,41 @@ static esp_err_t load_credentials(recovery_credentials_t *credentials)
     if (err != ESP_OK) {
         return err;
     }
-    err = nvs_get_str(handle, HW1_OTA_NVS_AP_PASS_KEY,
-                      credentials->ap_password, &ap_size);
+    err = read_recovery_secret(handle, HW1_OTA_NVS_AP_PASS_KEY,
+                               credentials->ap_password);
     if (err == ESP_OK) {
-        err = nvs_get_str(handle, HW1_OTA_NVS_AUTH_TOKEN_KEY,
-                          credentials->auth_token, &token_size);
+        err = read_recovery_secret(handle, HW1_OTA_NVS_AUTH_TOKEN_KEY,
+                                   credentials->auth_token);
     }
     nvs_close(handle);
-    if (err != ESP_OK || ap_size != token_size || ap_size < 13 || ap_size > 64 ||
-        strcmp(credentials->ap_password, credentials->auth_token) != 0) {
-        memset(credentials, 0, sizeof(*credentials));
-        return err == ESP_OK ? ESP_ERR_INVALID_SIZE : err;
+    if (err == ESP_OK &&
+        strcmp(credentials->ap_password, credentials->auth_token) == 0) {
+        err = ESP_ERR_INVALID_STATE;
     }
-    for (i = 0; i + 1 < ap_size; ++i) {
-        unsigned char c = (unsigned char)credentials->ap_password[i];
-        if (c < 0x20 || c > 0x7e) {
-            memset(credentials, 0, sizeof(*credentials));
-            return ESP_ERR_INVALID_ARG;
-        }
+    if (err != ESP_OK) {
+        secure_zero(credentials, sizeof(*credentials));
     }
-    return ESP_OK;
+    return err;
 }
 
-static void secure_zero(void *data, size_t size)
+/* For the console `status`: which secrets are stored, never their values. */
+static void recovery_secrets_present(bool *psk_set, bool *http_set)
 {
-    volatile uint8_t *bytes = (volatile uint8_t *)data;
-    while (size-- != 0) {
-        *bytes++ = 0;
+    char value[HW1_RECOVERY_CREDENTIAL_CAPACITY];
+    nvs_handle_t handle;
+    *psk_set = false;
+    *http_set = false;
+    if (!s_nvs_ready ||
+        nvs_open(HW1_OTA_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+        return;
     }
+    *psk_set = read_recovery_secret(handle, HW1_OTA_NVS_AP_PASS_KEY, value) ==
+               ESP_OK;
+    secure_zero(value, sizeof(value));
+    *http_set = read_recovery_secret(handle, HW1_OTA_NVS_AUTH_TOKEN_KEY,
+                                     value) == ESP_OK;
+    secure_zero(value, sizeof(value));
+    nvs_close(handle);
 }
 
 static void clear_upload_authorization(void)
@@ -645,24 +693,21 @@ static void feed_control_watchdog(void)
     }
 }
 
-static esp_err_t store_recovery_pin(const char *pin)
+/* Stores one recovery secret. A value equal to the other stored secret is
+ * refused (same_as_other), so the PSK can never double as the HTTP password. */
+static esp_err_t store_recovery_secret(const char *key, const char *other_key,
+                                       const char *value, bool *same_as_other)
 {
+    char other[HW1_RECOVERY_CREDENTIAL_CAPACITY];
     nvs_handle_t handle;
-    size_t length;
-    size_t i;
     esp_err_t err;
-    if (!s_nvs_ready || pin == NULL) {
+    *same_as_other = false;
+    if (!s_nvs_ready || value == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
-    length = strlen(pin);
-    if (length < 12 || length > 63) {
-        return ESP_ERR_INVALID_SIZE;
-    }
-    for (i = 0; i < length; ++i) {
-        unsigned char c = (unsigned char)pin[i];
-        if (c < 0x20 || c > 0x7e) {
-            return ESP_ERR_INVALID_ARG;
-        }
+    err = check_recovery_secret(value);
+    if (err != ESP_OK) {
+        return err;
     }
     err = nvs_open(HW1_OTA_NVS_NAMESPACE, NVS_READWRITE, &handle);
     if (err != ESP_OK) {
@@ -670,11 +715,15 @@ static esp_err_t store_recovery_pin(const char *pin)
     }
     /* A newer release's hw1up is left as it is. */
     err = hw1_ota_nvs_may_write(handle);
-    if (err == ESP_OK) {
-        err = nvs_set_str(handle, HW1_OTA_NVS_AP_PASS_KEY, pin);
+    if (err == ESP_OK &&
+        read_recovery_secret(handle, other_key, other) == ESP_OK &&
+        strcmp(other, value) == 0) {
+        *same_as_other = true;
+        err = ESP_ERR_INVALID_ARG;
     }
+    secure_zero(other, sizeof(other));
     if (err == ESP_OK) {
-        err = nvs_set_str(handle, HW1_OTA_NVS_AUTH_TOKEN_KEY, pin);
+        err = nvs_set_str(handle, key, value);
     }
     if (err == ESP_OK) {
         err = nvs_commit(handle);
@@ -1434,12 +1483,13 @@ static esp_err_t start_network(void)
     err = load_credentials(&credentials);
     if (err != ESP_OK) {
         ESP_LOGE(TAG,
-                 "Persistent 12..63-character recovery credential unavailable; "
-                 "SoftAP remains off (%s)", esp_err_to_name(err));
+                 "Recovery Wi-Fi password and HTTP password not both set "
+                 "(12..63 characters each, different); SoftAP remains off (%s)",
+                 esp_err_to_name(err));
         return err;
     }
     err = recovery_network_start(&credentials, &callbacks);
-    memset(&credentials, 0, sizeof(credentials));
+    secure_zero(&credentials, sizeof(credentials));  /* memset could be dropped as dead */
     if (err == ESP_OK &&
         xSemaphoreTake(s_snapshot_mutex, portMAX_DELAY) == pdTRUE) {
         s_snapshot.network_started = true;
@@ -1546,8 +1596,8 @@ static void boot_reconcile(void)
                              err, "could not journal emergency recovery hold"));
             /* Every hold must still be reachable over the air. start_network()
              * has no other reachable trigger here (CONTROL_START_NETWORK is
-             * enqueued only by the serial `setpin`), so returning without it
-             * left the device recoverable by cable alone. */
+             * enqueued only by the serial `setpsk`/`setpin`), so returning
+             * without it left the device recoverable by cable alone. */
             (void)start_network();
             return;
         }
@@ -1931,8 +1981,14 @@ static void print_status_console(void)
      * once the JSON outgrew it. */
     static char json[STATUS_JSON_MAX];
     size_t length = status_json(json, sizeof(json), NULL);
+    bool psk_set;
+    bool http_set;
     fwrite(json, 1, length, stdout);
     fputc('\n', stdout);
+    /* Console only: over HTTP both are set by definition. */
+    recovery_secrets_present(&psk_set, &http_set);
+    printf("credentials: wifi password %s, http password %s\n",
+           psk_set ? "set" : "NOT set", http_set ? "set" : "NOT set");
 }
 
 /* There is nothing sensitive in this list, and an operator who reaches this
@@ -1943,31 +1999,35 @@ static void print_console_help(void)
 {
     puts("commands:");
     puts("  help                     show this list");
-    puts("  unlock <credential>      authorize the mutating commands below");
+    puts("  unlock <http password>   authorize the mutating commands below");
     puts("  status                   print recovery state as JSON");
     puts("  apply                    install the staged firmware pair [locked]");
     puts("  cancel                   leave recovery and boot the main app");
     puts("  reboot                   restart the recovery updater");
-    puts("  setpin <12..63 chars>    set the recovery WPA2 + HTTP credential [locked]");
+    puts("  setpsk <12..63 chars>    set the recovery Wi-Fi (WPA2) password [locked]");
+    puts("  setpin <12..63 chars>    set the recovery HTTP password [locked]");
     puts("  allowdowngrade confirm   permit an older signed version this once [locked]");
     puts("  resetjournal confirm     repair the two OTA journal slots [locked]");
-    puts("[locked] commands need 'unlock' once a credential is set.");
+    puts("Both are 12..63 printable characters, no spaces, and must differ.");
+    puts("The network starts once both are set.");
+    puts("[locked] commands need 'unlock' once both are set.");
 }
 
 /* Serial console authorization.
  *
- * The hole this closes: `setpin` writes its argument to BOTH the WPA2 PSK and
- * the HTTP Basic password, so five seconds of physical access converted into
+ * The hole this closes: `setpsk` and `setpin` set the recovery WPA2 PSK and
+ * HTTP Basic password, so five seconds of physical access converted into
  * PERSISTENT REMOTE ownership of the recovery AP. The attacker walked away and
  * still had the device over the air. No eFuse fixes that; this does.
  *
  * Deliberately NOT gated: status, help, reboot, and above all `cancel`. Cancel
- * is escape hatch #1 - it boots the main app, where a superadmin can reset the
- * credential with `otapin` (same NVS namespace and keys, verified). Gating it
+ * is escape hatch #1 - it boots the main app, where a superadmin can reset
+ * both with `otapin` (same NVS namespace and keys, verified). Gating it
  * would strand a locked-out operator in recovery.
  *
- * Open while no credential is stored, because otherwise a fresh device could
- * never be provisioned - you would need the pin to set the pin.
+ * Open until both secrets are stored, because otherwise a fresh device could
+ * never be provisioned - you would need the password to set the password.
+ * `unlock` takes the HTTP password.
  *
  * Honest limits: the gate lives in the binary an attacker can replace, and the
  * throttle is RAM-resident so a reset clears it. This raises the cost of casual
@@ -1981,6 +2041,7 @@ static bool s_console_unlocked;
  * or be evicted by a network peer. */
 #define CONSOLE_PSEUDO_PEER 1u
 
+/* True once both secrets are stored, valid and different. */
 static bool console_credential_required(void)
 {
     recovery_credentials_t credentials;
@@ -2001,7 +2062,7 @@ static bool console_handle_unlock(const char *argument)
     int64_t retry_us = 0;
     bool ok;
     if (!console_credential_required()) {
-        puts("OK: no recovery credential is set; console is already open");
+        puts("OK: the recovery passwords are not both set; console is already open");
         return true;
     }
     if (auth_throttle_begin(&s_console_throttle, CONSOLE_PSEUDO_PEER,
@@ -2029,6 +2090,72 @@ static bool console_handle_unlock(const char *argument)
     note_activity(NULL);
     puts("OK: console unlocked for this session");
     return true;
+}
+
+/* setpsk / setpin. Changing either while both are stored restarts the updater,
+ * so the live AP and HTTP check never keep the old value. */
+static void console_store_secret(char *line, size_t line_size, bool wifi_psk)
+{
+    const char *name = wifi_psk ? "Wi-Fi password" : "HTTP password";
+    bool same_as_other = false;
+    bool complete = false;
+    bool network_was_started;
+    esp_err_t err;
+    if (xSemaphoreTake(s_operation_mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        secure_zero(line, line_size);
+        puts("Error: another OTA operation is active");
+        return;
+    }
+    /* A credential already stored may be live, or about to be (a network
+     * start in flight loads it before it sets the flag). */
+    network_was_started = snapshot_copy().network_started ||
+                          console_credential_required();
+    err = store_recovery_secret(
+        wifi_psk ? HW1_OTA_NVS_AP_PASS_KEY : HW1_OTA_NVS_AUTH_TOKEN_KEY,
+        wifi_psk ? HW1_OTA_NVS_AUTH_TOKEN_KEY : HW1_OTA_NVS_AP_PASS_KEY,
+        line + 7, &same_as_other);
+    secure_zero(line, line_size);
+    if (err == ESP_OK && network_was_started) {
+        /* Restart with the mutex still held, so a peer with the old
+         * credential cannot start an upload in between. */
+        printf("OK: %s stored; restarting so the recovery network uses it\n",
+               name);
+        snapshot_set(UPDATER_STATE_REBOOTING, "credential changed");
+        fflush(stdout);
+        vTaskDelay(pdMS_TO_TICKS(750));
+        esp_restart();
+    }
+    if (err == ESP_OK) {
+        complete = console_credential_required();
+    }
+    xSemaphoreGive(s_operation_mutex);
+    if (same_as_other) {
+        puts("Error: not stored; the Wi-Fi password and the HTTP password must differ");
+        return;
+    }
+    if (err != ESP_OK) {
+        printf("Error: %s not stored (%s); use 12..63 printable characters, no spaces\n",
+               name, journal_error_text(err));
+        return;
+    }
+    /* Provisioning a fresh device would otherwise lock the operator out with
+     * the credential they just created: the console was open only because
+     * none existed. */
+    s_console_unlocked = true;
+    if (!complete) {
+        printf("OK: %s stored; now set the %s with '%s <12..63 chars>'\n",
+               name, wifi_psk ? "HTTP password" : "Wi-Fi password",
+               wifi_psk ? "setpin" : "setpsk");
+        return;
+    }
+    err = enqueue_control(CONTROL_START_NETWORK, true);
+    if (err == ESP_OK) {
+        printf("OK: %s stored; authenticated recovery network start requested\n",
+               name);
+    } else {
+        printf("OK: %s stored, but recovery network start was not queued (%s); reboot and retry\n",
+               name, esp_err_to_name(err));
+    }
 }
 
 static void console_task(void *argument)
@@ -2068,50 +2195,24 @@ static void console_task(void *argument)
             continue;
         }
         /* Mutating commands only. status/help/reboot/cancel stay open. */
-        if ((strncmp(line, "setpin ", 7) == 0 ||
+        if ((strncmp(line, "setpsk ", 7) == 0 ||
+             strncmp(line, "setpin ", 7) == 0 ||
              strcmp(line, "apply") == 0 ||
              strcmp(line, "allowdowngrade confirm") == 0 ||
              strcmp(line, "resetjournal confirm") == 0) &&
             !console_authorized()) {
             secure_zero(line, sizeof(line));
-            puts("Error: locked. Use 'unlock <credential>' first, or 'cancel' to "
-                 "boot the main app and reset it there with 'otapin'.");
+            puts("Error: locked. Use 'unlock <http password>' first, or 'cancel' to "
+                 "boot the main app and reset both there with 'otapin'.");
             continue;
         }
         if (strcmp(line, "status") == 0) {
             print_status_console();
             continue;
-        } else if (strncmp(line, "setpin ", 7) == 0) {
-            if (xSemaphoreTake(s_operation_mutex, pdMS_TO_TICKS(1000)) == pdTRUE) {
-                bool network_was_started = snapshot_copy().network_started;
-                err = store_recovery_pin(line + 7);
-                secure_zero(line, sizeof(line));
-                xSemaphoreGive(s_operation_mutex);
-                if (err == ESP_OK) {
-                    /* Provisioning a fresh device would otherwise lock the
-                     * operator out with the credential they just created: the
-                     * console was open only because none existed. */
-                    s_console_unlocked = true;
-                    if (network_was_started) {
-                        puts("OK: persistent recovery credential stored; reboot required before WPA2/HTTP use the new value");
-                    } else {
-                        esp_err_t queue_err =
-                            enqueue_control(CONTROL_START_NETWORK, true);
-                        if (queue_err == ESP_OK) {
-                            puts("OK: persistent recovery credential stored; authenticated recovery network start requested");
-                        } else {
-                            printf("OK: credential stored, but recovery network start was not queued (%s); reboot and retry\n",
-                                   esp_err_to_name(queue_err));
-                        }
-                    }
-                } else {
-                    printf("Error: credential not stored (%s); use 12..63 printable characters\n",
-                           journal_error_text(err));
-                }
-            } else {
-                secure_zero(line, sizeof(line));
-                puts("Error: another OTA operation is active");
-            }
+        } else if (strncmp(line, "setpsk ", 7) == 0 ||
+                   strncmp(line, "setpin ", 7) == 0) {
+            console_store_secret(line, sizeof(line),
+                                 strncmp(line, "setpsk ", 7) == 0);
             continue;
         } else if (strcmp(line, "apply") == 0) {
             err = enqueue_control(CONTROL_APPLY_STAGED, true);

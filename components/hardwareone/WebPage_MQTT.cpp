@@ -183,15 +183,19 @@ void streamMqttInner(httpd_req_t* req, bool guestView) {
   // Display TLS mode as a clear status
   if (gSettings.mqttTlsMode == 0) {
     httpd_resp_send_chunk(req, "<span style=\"color:var(--warning);\">None</span> <span style=\"font-size:0.85em;color:var(--panel-fg);\">(unencrypted)</span>", HTTPD_RESP_USE_STRLEN);
-  } else if (gSettings.mqttTlsMode == 1) {
-    httpd_resp_send_chunk(req, "<span style=\"color:var(--success);\">TLS</span> <span style=\"font-size:0.85em;color:var(--panel-fg);\">(encrypted, trusts any server)</span>", HTTPD_RESP_USE_STRLEN);
   } else if (gSettings.mqttTlsMode == 2) {
     httpd_resp_send_chunk(req, "<span style=\"color:var(--success);\">TLS + Verify</span>", HTTPD_RESP_USE_STRLEN);
     if (gSettings.mqttCaCertPath.length() > 0) {
       httpd_resp_send_chunk(req, " <span style=\"font-size:0.85em;color:var(--panel-fg);\">(", HTTPD_RESP_USE_STRLEN);
       streamHtmlEscaped(req, gSettings.mqttCaCertPath.c_str(), strlen(gSettings.mqttCaCertPath.c_str()));
       httpd_resp_send_chunk(req, ")</span>", HTTPD_RESP_USE_STRLEN);
+    } else {
+      // The client refuses to connect without a CA; say so here too.
+      httpd_resp_send_chunk(req, " <span style=\"font-size:0.85em;color:var(--warning);\">(no CA certificate set: will not connect)</span>", HTTPD_RESP_USE_STRLEN);
     }
+  } else {
+    // Only 0 and 2 exist; startMqtt refuses any other stored value.
+    httpd_resp_send_chunk(req, "<span style=\"color:var(--warning);\">Unsupported TLS mode</span> <span style=\"font-size:0.85em;color:var(--panel-fg);\">(will not connect: choose None or TLS + Verify)</span>", HTTPD_RESP_USE_STRLEN);
   }
   
   httpd_resp_send_chunk(req, "</td></tr><tr><td>Username</td><td id=\"cfg-user\">", HTTPD_RESP_USE_STRLEN);

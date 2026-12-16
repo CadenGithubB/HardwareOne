@@ -188,6 +188,8 @@ bool executeUnifiedWebCommand(httpd_req_t* req, AuthContext& ctx,
 // Audit / Redaction utilities
 // Centralized redaction for audit logs and debug output
 String redactCmdForAudit(const String& argsInput);
+// A redaction rule names this line's command (even one this build lacks).
+bool auditRedactionRuleApplies(const String& line);
 // Reuse a resolution already computed for this exact line. The public wrapper
 // above remains the compatibility entrypoint for transports and UI surfaces.
 String redactCmdForAudit(const String& argsInput,

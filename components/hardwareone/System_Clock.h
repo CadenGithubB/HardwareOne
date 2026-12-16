@@ -227,9 +227,10 @@ const char* timezoneOptionsText();
 //
 // Each step owes the same follow-up chores — post the TIME_SYNCED event on the
 // first valid clock, write/refresh the boot anchor, resolve pending user
-// timestamps, wake the automation scheduler, push the time into the RTC,
-// log large corrections. Historically every source hand-rolled its own
-// subset (timeset did none; the RTC paths did none; the ring path copied
+// timestamps, wake the automation scheduler and pull back next runs a wrong
+// future clock left, push the time into the RTC, log large corrections.
+// Historically every source hand-rolled its own subset (timeset did none;
+// the RTC paths did none; the ring path copied
 // the NTP path and still missed one), so which chores ran depended on which
 // source happened to win. clockStepped() is the single chokepoint: call it
 // immediately after EVERY successful settimeofday(). Cheap chores run
@@ -272,7 +273,8 @@ const char* syncSourceKeyNow();
 // chip itself, not mesh time (after the next boot it would read back as
 // "rtc": as a master the device would pass the time on as a source of its
 // own), and not a clock carried over a soft restart (SYNC_NONE while set: it
-// may have come from the mesh).
+// may have come from the mesh). An NTP step is written only once a second
+// reply agrees with it (clockStepped).
 constexpr bool sourceWritesRtc(SyncSource s) { return s != SYNC_NONE && s != SYNC_RTC && s != SYNC_MESH && s != SYNC_MESH_NTP; }
 
 // ----- Setting the clock ---------------------------------------------------

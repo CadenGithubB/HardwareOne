@@ -36,6 +36,9 @@ def checked_name(name):
         # build_board.sh --wdt-soak adds this suffix to the build directory; a
         # name ending in it would share that directory and inherit the soak.
         raise ValueError("names must not end in '-wdt-soak' (reserved for watchdog soak builds)")
+    if name.endswith("-encrypted"):
+        # Same for build_board.sh --encrypted, whose sdkconfig burns eFuses.
+        raise ValueError("names must not end in '-encrypted' (reserved for encrypted builds)")
     return name
 
 
@@ -44,9 +47,11 @@ def config_path(name):
 
 
 def build_dir(name):
-    # tools/build_board.sh --wdt-soak exports HW1_WDT_SOAK=1 so the watchdog
-    # soak image keeps its own directory (its sdkconfig values stick).
-    suffix = "-wdt-soak" if os.environ.get("HW1_WDT_SOAK") == "1" else ""
+    # tools/build_board.sh --wdt-soak / --encrypted export HW1_WDT_SOAK=1 /
+    # HW1_ENCRYPTED=1 so those images keep their own directory (their
+    # sdkconfig values stick). Same order as build_board.sh.
+    suffix = "-encrypted" if os.environ.get("HW1_ENCRYPTED") == "1" else ""
+    suffix += "-wdt-soak" if os.environ.get("HW1_WDT_SOAK") == "1" else ""
     return REPO / ("build-config-" + checked_name(name) + suffix)
 
 

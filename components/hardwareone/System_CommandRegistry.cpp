@@ -699,9 +699,11 @@ static constexpr CommandModule kCommandModules[] = {
     "camera sensor that is both compiled in and enabled -- on boards with no camera the "
     "capture simply fails. images lists saved photos with sizes and storage stats (add "
     "sd to list the card, json for app/BLE output); imagedelete \"<path>\" removes one "
-    "(path must be quoted). imagesend transmits a photo to another device over ESP-NOW: "
-    "imagesend <device> \"<path>\" resolves the device by name or MAC and sends the "
-    "named file (path required).", imageCommands,        &imageCommandsCount, 0, nullptr },
+    "(path must be quoted). imagesend transmits a photo to another device over ESP-NOW, "
+    "resolving the device by name or MAC (path required): imagesend <device> "
+    "<target-user> <target-pass> \"<path>\" reaches any mesh device (the login is an "
+    "account on the receiver; photos over 1 MB are refused), and imagesend <device> "
+    "\"<path>\" without a login reaches only the bond partner (up to 4 MB).", imageCommands,        &imageCommandsCount, 0, nullptr },
 #endif
 #if ENABLE_MAPS
   { "map",        "Map navigation and waypoints", "On-device offline map subsystem backed by region map files stored under /maps/ "
@@ -769,7 +771,7 @@ static constexpr CommandModule kCommandModules[] = {
     cm5PresenceCommands, &cm5PresenceCommandsCount,
     0, nullptr },
   { "ota",        "Signed firmware recovery and update", "Native ESP-IDF signed OTA support. otastatus reports the journal, "
-    "partition identity, staged pair, and last result. A superadmin sets a persistent recovery credential with otapin - "
+    "partition identity, staged pair, and last result. A superadmin sets the recovery Wi-Fi and HTTP passwords with otapin - "
     "on the physical serial console only, because it decides whether recovery can be reached at all - then "
     "uploads /system/ota/candidate.part and manifest.part, validates and journals them with otastage confirm, then uses "
     "otaupdate confirm to reboot into the immutable factory recovery updater. otarecovery confirm enters the same "

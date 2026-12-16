@@ -527,6 +527,10 @@ def test_mask_and_redact():
     assert redact_command("cmd login morgan pw") == "cmd login ***"
     assert redact_command("code Synthetic!Pass123") == "code ***"
     assert redact_command("CODE 0123 4567") == "CODE ***"
+    assert redact_command('espnowsendfile B bob pw "/a.txt"') == "espnowsendfile B bob ***"
+    assert redact_command('espnowsendfile B "/a.txt"') == 'espnowsendfile B "/a.txt"'
+    assert redact_command('imagesend B bob pw "/images/p.jpg"') == "imagesend B bob ***"
+    assert redact_command('espnowremote A alice pw1 espnowsendfile B bob pw2 "/a.txt"') == "espnowremote A ***"
 
 
 def test_credentials_from_entry():

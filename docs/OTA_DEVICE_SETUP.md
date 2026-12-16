@@ -229,7 +229,8 @@ At the `hw1up>` prompt:
 
 ```text
 status
-setpin REPLACE_WITH_A_UNIQUE_12_TO_63_CHAR_PASSPHRASE
+setpsk REPLACE_WITH_THE_RECOVERY_WIFI_PASSWORD
+setpin REPLACE_WITH_A_DIFFERENT_RECOVERY_HTTP_PASSWORD
 cancel
 ```
 
@@ -239,11 +240,17 @@ image that was just flashed. No format step is needed or available.
 update: `resultCode` (the words of `otastatus json`, `none` before the first),
 `resultSequence` and `resultDetail`.
 
-`setpin` stores the recovery credential. It is currently BOTH the WPA2 PSK for
-`HW1-Recovery-XXXX` and the HTTP Basic password (username `admin`);
-`recovery_network_start` refuses to run unless the two stored values are
-byte-identical. The device never prints it back and has no verify command, so
-record it before you type it.
+The recovery credential is two different passwords, 12 to 63 printable
+characters each. `setpsk` stores the WPA2 password of the `HW1-Recovery-XXXX`
+network; `setpin` stores the HTTP Basic password (username `admin`) that
+authorizes uploads and actions on that network. They are separate because
+everyone who joins the network knows its Wi-Fi password. Either command refuses
+a value equal to the other password, and the recovery network starts only once
+both are set. The device never prints them back and has no verify command, so
+record them before you type them; `status` only says which of the two are set.
+Once both are set the console locks: `unlock <http password>` opens it again.
+Changing either while both are stored restarts the updater at once, so the
+recovery network never keeps the old one.
 
 `cancel` selects the valid main image and reboots. `reboot` only restarts the
 updater.
@@ -257,16 +264,18 @@ FS: LittleFS mounted successfully
 FIRST-TIME SETUP
 ```
 
-Complete it to create your superadmin. If you skipped `setpin`, set the
-recovery credential now with `otapin <12 to 63 printable characters>`. Without
-it the updater refuses to raise the recovery SoftAP at all, which is the single
-most common way this system looks broken when it is not.
+Complete it to create your superadmin. If you skipped `setpsk`/`setpin`, set
+both passwords now with `otapin <wifi-password> <http-password>`: 12 to 63
+printable characters each, no spaces (the space separates them), and different
+from each other. `otapin clear confirm` removes both. Without both the updater
+refuses to raise the recovery SoftAP at all, which is the single most common
+way this system looks broken when it is not.
 
 Do this while you still have the cable attached: `otapin` is restricted to the
 physical serial console, so it is not reachable from the web UI, Bluetooth,
 MQTT, ESP-NOW, the OLED or the glasses. Everything else in the OTA lifecycle
 (`otawrite`, `otastage`, `otaupdate`) stays available remotely - only changing
-or clearing the credential requires someone at the device. If you do get locked
+or clearing the passwords requires someone at the device. If you do get locked
 out, the recovery console's `cancel` boots the main app on the same USB
 connection, and you can set it again from there.
 
@@ -300,8 +309,13 @@ audit fails with a confusing signature error.
 On the device, `otastatus` should show the running partition as `ota_0`, a
 coherent journal, and `recoveryCredentialConfigured` true. Its "Factory
 updater" line (`factoryUpdaterVersion` in `otastatus json`) names the recovery
-updater in the factory slot, for example `1.1.0+<suffix>`; a manifest whose
-`minUpdaterVersion` is newer than that is refused.
+updater in the factory slot, for example `1.2.0+<suffix>`; a manifest whose
+`minUpdaterVersion` is newer than that is refused. Updater 1.2.0 is the first
+that takes two different recovery passwords; an older updater refuses to start
+its network with the passwords this firmware's `otapin` stores. A release that
+depends on the split passwords can set `HW1_MIN_UPDATER_VERSION=1.2.0` when
+running `tools/build_deployment.sh`, so its manifest is refused on an older
+updater.
 
 ## Known rough edges
 
@@ -352,7 +366,8 @@ bootloader, the partition table, the `factory` updater, `ota_0`, a blank
 `feathers3_fe`. The existing paired build directories are fine if nothing has
 changed since they were built. Then repeat
 [step 4](#4-set-the-recovery-credential-and-finish-setup). The erase removed
-NVS, so `setpin` (or `otapin`) is needed again, and so is first-time setup.
+NVS, so `setpsk` and `setpin` (or `otapin`) are needed again, and so is
+first-time setup.
 
 **Tags are mostly lightweight here** (2026-11-08: 51 of the 57 tags, including
 `v0.99.98.4` and `v0.99.99`), so `git push --follow-tags` does not push them.
@@ -397,8 +412,8 @@ then refused by that one.
 
 ## Notes
 
-Provisioning is now: build updater, build app, one guarded flash, set a
-credential, finish setup. The previous procedure required a second updater
+Provisioning is now: build updater, build app, one guarded flash, set the two
+recovery passwords, finish setup. The previous procedure required a second updater
 build with a destructive `formatfs confirm` console command compiled in, a
 manual Kconfig flip in each direction, and a second migration flash to remove
 it. Flashing a host-built blank filesystem removed all of that, and with it the

@@ -82,6 +82,7 @@ This note collects review findings and handoff items from the recent Claude fixe
 
 ### Encryption: identity-only key-epoch recovery
 
+- **Superseded by ARTEX #15 (removed).** The MAC-only key fallback and epoch selection no longer exist: the device key is SHA-256(MAC:flash UID), or, when the UID cannot be read, a random 32-byte key kept in NVS (`hw1devkey/rndkey`). `ensureDeviceKeyEpochSelected()` now only checks and logs that single key. The notes below are history.
 - Device secrets are AES-256-GCM sealed with a key derived from the eFuse MAC and flash UID. A transient UID-read failure can save a secret under the MAC-only epoch; authenticated decryption safely identifies which candidate opens the existing blob.
 - Full selection during `readSettingsJson()` already includes the ESP-NOW identity blob, but it never ran when settings.json was absent or unreadable. A boot-time `ensureDeviceKeyEpochSelected()` fallback now performs identity-only selection in that case, before the identity load. It distinguishes an initialized current key from a validated epoch, avoids duplicate selection after a successful settings load, and never regenerates or rewrites the identity.
 - Closeout: the production fallback body passed its selection/no-duplicate/retry behavior checks under ASan/UBSan, and source-contract checks pin the boot ordering, identity-blob candidate, MAC-only fallback, authenticated probe and read-only identity inspection. Both firmware targets and the public mirror pass. No physical flash-UID failure was injected.

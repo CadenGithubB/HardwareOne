@@ -1532,6 +1532,10 @@ static esp_err_t handleBondRole(httpd_req_t* req) {
 // forwarded confirmation) is listed on the same rule. Used by the bonded-device
 // settings panel (sendSequential) and hw.cliConfirm.
 
+// Same limit as /api/cli/batch: each command runs on the one httpd task, so
+// a batch starts no new command once this much time has passed.
+static constexpr uint32_t kBondCliBatchBudgetMs = 60000;
+
 static esp_err_t handleBondCliBatch(httpd_req_t* req) {
   WEB_AUTH_JSON_OR_RETURN(req, ctx);
 
@@ -1568,13 +1572,37 @@ static esp_err_t handleBondCliBatch(httpd_req_t* req) {
   }
 
   PSRAM_JSON_DOC(doc);
-  DeserializationError jerr = deserializeJson(doc, body.c_str(), body.len);
-  if (jerr || !doc["commands"].is<JsonArray>()) {
+  CliBatchBodyReader bodyReader{body.c_str(), body.len, 0};
+  DeserializationError jerr = deserializeJson(doc, bodyReader);
+  if (jerr || bodyReader.trailingData() || !doc["commands"].is<JsonArray>()) {
     httpd_resp_send(req, "{\"ok\":false,\"error\":\"Expected {\\\"commands\\\":[...]} JSON body\"}", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
   }
 
   JsonArray commands = doc["commands"].as<JsonArray>();
+  // The /api/cli/batch limits, both checked before any command is sent.
+  if (commands.size() > kCliBatchMaxCommands) {
+    char reply[96];
+    snprintf(reply, sizeof(reply), "{\"ok\":false,\"error\":\"a batch holds at most %u commands\"}",
+             static_cast<unsigned>(kCliBatchMaxCommands));
+    httpd_resp_set_status(req, "400 Bad Request");
+    httpd_resp_send(req, reply, HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+  }
+  // Each command runs as "remote:<command>", which must fit the executor.
+  constexpr size_t kRemotePrefixLen = sizeof("remote:") - 1;
+  for (JsonVariantConst value : commands) {
+    String command = value.as<String>();
+    command.trim();
+    if (command.length() + kRemotePrefixLen > CMD_INPUT_MAX) {
+      char reply[96];
+      snprintf(reply, sizeof(reply), "{\"ok\":false,\"error\":\"a command is longer than %u bytes\"}",
+               static_cast<unsigned>(CMD_INPUT_MAX - kRemotePrefixLen));
+      httpd_resp_set_status(req, "400 Bad Request");
+      httpd_resp_send(req, reply, HTTPD_RESP_USE_STRLEN);
+      return ESP_OK;
+    }
+  }
   const bool interactive = doc["interactive"] | false;
   // ArduinoJson owns reply text in PSRAM; do not retain a second String list.
   PSRAM_JSON_DOC(respDoc);
@@ -1638,10 +1666,17 @@ static esp_err_t handleBondCliBatch(httpd_req_t* req) {
     noteFailed(ok, out);
     count = 2;
   } else {
+    const uint32_t batchStartMs = millis();
     for (JsonVariant v : commands) {
       if (!requestSessionLive()) {
         results.clear();
         failed.clear();
+        break;
+      }
+      if (count > 0 && millis() - batchStartMs > kBondCliBatchBudgetMs) {
+        const String out = "Error: batch time limit reached; the remaining commands were not run";
+        if (resultsBuffered && !results.add(out)) resultsBuffered = false;
+        noteFailed(false, out);
         break;
       }
       String cmd = v.as<String>();

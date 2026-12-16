@@ -303,8 +303,9 @@ enum class OledKeyboardDictationPolicy : uint8_t {
 // The MODE key (SELECT / in-grid '*') cycles through every mode in enum order:
 // lowercase -> uppercase -> numbers -> symbols -> pattern -> mic -> lowercase.
 // PATTERN stays in the rotation on purpose: the OLED login screen accepts a
-// gamepad pattern in place of a text password (isValidUser() checks both
-// hashes), so the login keyboard MUST be able to reach it via SELECT.
+// gamepad pattern in place of a text password (loginTransport() checks both
+// hashes for SOURCE_LOCAL_DISPLAY only), so the login keyboard MUST be able
+// to reach it via SELECT.
 //
 // MIC is the one CONDITIONAL member. Every field must explicitly allow
 // dictation, and an allowed field still needs a mic source AND an authenticated

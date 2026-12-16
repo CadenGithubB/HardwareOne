@@ -563,10 +563,12 @@ void rtcTask(void* pvParameters) {
     // if not calibrated, sync TO RTC, but only from a source that knows the
     // time: not mesh time and not a clock carried over a soft restart (it may
     // have come from the mesh), or the chip would read back as "rtc" at every
-    // later boot. Such a chip waits for the next ntp, timeset, ring or cm5
-    // step (Clock::clockStepped writes it then).
+    // later boot. Nor from a lone NTP reply, which may be forged. Such a chip
+    // waits for an NTP reply that agrees with the clock, or a timeset, ring or
+    // cm5 step (Clock::clockStepped writes it then).
     if (!gSettings.rtcTimeHasBeenSet) {
-      if (Clock::sourceWritesRtc(Clock::syncSource()) && rtcSyncFromSystem()) {
+      if (Clock::sourceWritesRtc(Clock::syncSource()) &&
+          Clock::syncSource() != Clock::SYNC_NTP && rtcSyncFromSystem()) {
         broadcastOutput("[RTC] RTC set from system time");
         setSetting(gSettings.rtcTimeHasBeenSet, true);
       }

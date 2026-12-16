@@ -163,7 +163,8 @@ void fileSlotsBootCleanup();
 // never complete). RAM slots are released inline; streaming slots are failed
 // via the cmd_exec deferral (their .part/buffers may be mid-write) and the new
 // transfer takes a DIFFERENT free slot. Different peers never conflict — the
-// destination inbox is per-peer.
+// destination inbox is per-peer. A peer has one ordinary file (kind 0)
+// arriving or being stored at a time: another is refused kFileSlotErrBusy.
 //
 // On success the slot transitions to RECEIVING and is fully populated —
 // `filename` and the rest of the metadata are copied in here, so the caller
@@ -196,6 +197,25 @@ enum FileSlotLookup : uint8_t {
 // non-null) tells the two apart. Runs on espnow_task with a bounded wait.
 FileTransferSlot* fileSlotsFindByTransfer(const uint8_t peerMac[6], uint32_t transferId,
                                           FileSlotLookup* resultOut = nullptr);
+
+// What a FILE_START's (peer, transferId) already holds (ARTEX #49: only a true
+// duplicate skips v4FileAdmit). DUPLICATE is fileSlotsAllocate's duplicate
+// test: a RECEIVING slot with the same name, size, chunk count, chunk size and
+// kind. OTHER: the id belongs to another file, or to a transfer already
+// finishing. espnow_task, bounded wait.
+enum FileSlotStartMatch : uint8_t {
+  FILE_SLOT_START_NONE      = 0,
+  FILE_SLOT_START_DUPLICATE = 1,
+  FILE_SLOT_START_OTHER     = 2,
+  FILE_SLOT_START_BUSY      = 3,  // the table lock was not obtained
+};
+FileSlotStartMatch fileSlotsMatchStart(const uint8_t peerMac[6], uint32_t transferId, const char* filename,
+                                       uint32_t fileSize, uint16_t chunkCount, uint16_t chunkSize, uint8_t kind);
+
+// Bytes of ordinary files (kind 0) from `peerMac` still arriving or being
+// stored, each rounded up to a 4 KB flash block: not yet in its inbox, so the
+// push cap adds them. cmd_exec.
+uint32_t fileSlotsPeerFileBytes(const uint8_t peerMac[6]);
 
 // Write a chunk into the slot's buffer at offset = chunkIdx * chunkSize.
 // RAM-path slots ONLY — a streaming slot returns false here; those go through

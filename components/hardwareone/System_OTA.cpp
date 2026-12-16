@@ -3,6 +3,7 @@
 #include <ArduinoJson.h>
 #include <FS.h>
 #include <atomic>
+#include <ctype.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,7 @@
 #include "hw1_ota_nvs.h"
 #include "hw1_ota_protocol.h"
 #include "mbedtls/base64.h"
+#include "mbedtls/platform_util.h"
 #include "mbedtls/sha256.h"
 #include "nvs.h"
 #include "System_CommandRegistry.h"
@@ -768,29 +770,23 @@ bool validateCandidate(const char* imagePath, const char* manifestPath,
   return true;
 }
 
+// Both recovery secrets stored and different: the updater raises its network
+// only then (load_credentials in tools/updater/main/updater_main.c).
 bool credentialConfigured() {
   nvs_handle_t handle = 0;
   if (nvs_open(HW1_OTA_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) return false;
-  size_t apLength = 0;
-  size_t tokenLength = 0;
-  const esp_err_t apErr = nvs_get_str(handle, HW1_OTA_NVS_AP_PASS_KEY, nullptr, &apLength);
-  const esp_err_t tokenErr = nvs_get_str(handle, HW1_OTA_NVS_AUTH_TOKEN_KEY, nullptr, &tokenLength);
-  bool valid = apErr == ESP_OK && tokenErr == ESP_OK &&
-               apLength > kMinimumRecoveryPassphrase &&
-               apLength <= kMaximumRecoveryPassphrase + 1 &&
-               tokenLength == apLength;
   char apPass[kMaximumRecoveryPassphrase + 1]{};
   char authToken[kMaximumRecoveryPassphrase + 1]{};
-  if (valid) {
-    size_t readAp = sizeof(apPass);
-    size_t readToken = sizeof(authToken);
-    valid = nvs_get_str(handle, HW1_OTA_NVS_AP_PASS_KEY, apPass, &readAp) == ESP_OK &&
-            nvs_get_str(handle, HW1_OTA_NVS_AUTH_TOKEN_KEY, authToken, &readToken) == ESP_OK &&
-            readAp == readToken && memcmp(apPass, authToken, readAp) == 0;
-  }
+  size_t readAp = sizeof(apPass);
+  size_t readToken = sizeof(authToken);
+  // nvs_get_str sizes include the terminator.
+  bool valid = nvs_get_str(handle, HW1_OTA_NVS_AP_PASS_KEY, apPass, &readAp) == ESP_OK &&
+               nvs_get_str(handle, HW1_OTA_NVS_AUTH_TOKEN_KEY, authToken, &readToken) == ESP_OK &&
+               readAp > kMinimumRecoveryPassphrase && readToken > kMinimumRecoveryPassphrase &&
+               (readAp != readToken || memcmp(apPass, authToken, readAp) != 0);
   nvs_close(handle);
-  memset(apPass, 0, sizeof(apPass));
-  memset(authToken, 0, sizeof(authToken));
+  mbedtls_platform_zeroize(apPass, sizeof(apPass));
+  mbedtls_platform_zeroize(authToken, sizeof(authToken));
   return valid;
 }
 
@@ -806,12 +802,13 @@ const char* hw1upErrorText(esp_err_t err) {
   return err == HW1_OTA_NVS_ERR_NEWER ? HW1_OTA_NVS_NEWER_TEXT : esp_err_to_name(err);
 }
 
-bool storeCredential(const String& passphrase, char* reason, size_t reasonSize) {
+bool storeCredential(const String& wifiPsk, const String& httpPassword, char* reason,
+                     size_t reasonSize) {
   nvs_handle_t handle = 0;
   esp_err_t err = nvs_open(HW1_OTA_NVS_NAMESPACE, NVS_READWRITE, &handle);
   if (err == ESP_OK) err = mayWriteHw1up(handle);
-  if (err == ESP_OK) err = nvs_set_str(handle, HW1_OTA_NVS_AP_PASS_KEY, passphrase.c_str());
-  if (err == ESP_OK) err = nvs_set_str(handle, HW1_OTA_NVS_AUTH_TOKEN_KEY, passphrase.c_str());
+  if (err == ESP_OK) err = nvs_set_str(handle, HW1_OTA_NVS_AP_PASS_KEY, wifiPsk.c_str());
+  if (err == ESP_OK) err = nvs_set_str(handle, HW1_OTA_NVS_AUTH_TOKEN_KEY, httpPassword.c_str());
   if (err == ESP_OK) err = nvs_commit(handle);
   if (handle) nvs_close(handle);
   if (err != ESP_OK) {
@@ -1598,9 +1595,9 @@ const char* cmdOtaPin(const String& argsInput) {
   // no credential (tools/updater/main/updater_main.c), one hijacked super-admin
   // session anywhere could run `otapin clear confirm` and take recovery offline
   // from the other side of the planet, leaving the physical console - which is
-  // deliberately UNGATED while no credential exists - as the only way back in.
-  // Setting a NEW value is equally sensitive: it hands the attacker the WPA2 PSK
-  // and HTTP token for the next recovery boot.
+  // deliberately UNGATED until both passwords exist - as the only way back in.
+  // Setting NEW values is equally sensitive: it hands the attacker the WPA2 PSK
+  // and HTTP password for the next recovery boot.
   //
   // Cable-only costs nothing operationally. The credential is provisioned once
   // during cable bring-up, and every remote step that matters (otawrite,
@@ -1615,35 +1612,62 @@ const char* cmdOtaPin(const String& argsInput) {
   // Allocate before copying the secret so an early allocation failure cannot
   // bypass the existing secret-clearing paths.
   PSRAM_STATIC_BUF(error, 160);
-  String passphrase = argsInput;
-  passphrase.trim();
+  // Trim by bounds, not String::trim(): its memmove leaves secret bytes past
+  // the new terminator, where secureClearString does not reach.
+  size_t begin = 0;
+  size_t end = argsInput.length();
+  while (begin < end && isspace(static_cast<unsigned char>(argsInput[begin]))) ++begin;
+  while (end > begin && isspace(static_cast<unsigned char>(argsInput[end - 1]))) --end;
+  String passphrase = argsInput.substring(begin, end);
   if (passphrase.equalsIgnoreCase("clear confirm")) {
     if (!clearCredential(error, error_SIZE)) return error;
     systemEventPost(SYSEVT_OTA_CREDENTIAL_CHANGED, "cleared",
                     currentAuthContext().user.c_str());
-    return "Recovery credential cleared. Recovery mode will remain offline until otapin is set again.";
+    return "Recovery passwords cleared. Recovery mode will remain offline until otapin is set again.";
   }
-  if (passphrase.length() < kMinimumRecoveryPassphrase ||
-      passphrase.length() > kMaximumRecoveryPassphrase) {
-    secureClearString(passphrase);
-    return "Error: Usage: otapin <12..63 printable characters> | otapin clear confirm";
-  }
-  for (size_t i = 0; i < passphrase.length(); ++i) {
-    const unsigned char c = static_cast<unsigned char>(passphrase[i]);
-    if (c < 0x20 || c > 0x7e) {
-      secureClearString(passphrase);
-      return "Error: recovery credential must contain printable ASCII only";
-    }
-  }
-  const bool stored = storeCredential(passphrase, error, error_SIZE);
+  // Two secrets, so the Wi-Fi password every AP client knows never also
+  // authorizes an upload. A space separates them, so neither may contain one.
+  const int split = passphrase.indexOf(' ');
+  String wifiPsk = split > 0 ? passphrase.substring(0, split) : String();
+  String httpPassword = split > 0 ? passphrase.substring(split + 1) : String();
+  // No trim here (same tail problem): a doubled space fails the check below.
   secureClearString(passphrase);
+  const char* problem = nullptr;
+  const String* const values[] = {&wifiPsk, &httpPassword};
+  for (const String* value : values) {
+    if (value->length() < kMinimumRecoveryPassphrase ||
+        value->length() > kMaximumRecoveryPassphrase) {
+      problem = "Error: Usage: otapin <wifi-password> <http-password> (12..63 printable "
+                "characters each, no spaces) | otapin clear confirm";
+      break;
+    }
+    for (size_t i = 0; i < value->length(); ++i) {
+      const unsigned char c = static_cast<unsigned char>((*value)[i]);
+      if (c <= 0x20 || c > 0x7e) {
+        problem = "Error: recovery passwords must be printable ASCII without spaces";
+        break;
+      }
+    }
+    if (problem) break;
+  }
+  if (!problem && wifiPsk == httpPassword) {
+    problem = "Error: the Wi-Fi password and the HTTP password must differ";
+  }
+  if (problem) {
+    secureClearString(wifiPsk);
+    secureClearString(httpPassword);
+    return problem;
+  }
+  const bool stored = storeCredential(wifiPsk, httpPassword, error, error_SIZE);
+  secureClearString(wifiPsk);
+  secureClearString(httpPassword);
   if (!stored) return error;
   // subject distinguishes set from cleared, which the command audit log cannot:
   // the redaction rule renders `otapin <secret>` and `otapin clear confirm`
   // identically as `otapin ***`.
   systemEventPost(SYSEVT_OTA_CREDENTIAL_CHANGED, "set",
                   currentAuthContext().user.c_str());
-  return "Persistent recovery credential set for WPA2 and HTTP authentication. It is never shown by status.";
+  return "Recovery Wi-Fi password and HTTP password set. They are never shown by status.";
 }
 
 const char* cmdOtaStage(const String& argsInput) {
@@ -1743,7 +1767,7 @@ const char* cmdOtaStage(const String& argsInput) {
            promoted.verified.manifest.version, promoted.size,
            credentialConfigured()
                ? "Run otaupdate confirm."
-               : "Set the recovery credential with otapin on the serial console, "
+               : "Set the recovery passwords with otapin on the serial console, "
                  "then run otaupdate confirm.");
   return response;
 }
@@ -1756,7 +1780,7 @@ const char* cmdOtaUpdate(const String& argsInput) {
     return "Error: Usage: otaupdate confirm [force-power]";
   }
   if (!credentialConfigured()) {
-    return "Error: set a recovery credential first - run otapin <12..63 characters> on the serial console";
+    return "Error: set the recovery passwords first - run otapin <wifi-password> <http-password> on the serial console";
   }
 
   PSRAM_STATIC_BUF(response, 240);
@@ -1816,7 +1840,7 @@ const char* cmdOtaRecovery(const String& argsInput) {
     return "Error: Usage: otarecovery confirm [allow-downgrade]";
   }
   if (!credentialConfigured()) {
-    return "Error: set a recovery credential first - run otapin <12..63 characters> on the serial console";
+    return "Error: set the recovery passwords first - run otapin <wifi-password> <http-password> on the serial console";
   }
 
   PSRAM_STATIC_BUF(response, 220);
@@ -2344,8 +2368,8 @@ void otaSystemOnImageMarkedValid(bool provisioningShortcut) {
 const CommandEntry otaCommands[] = {
     {"otastatus", "Show signed recovery OTA state. (add 'json')", false,
      cmdOtaStatus, "Usage: otastatus [json]"},
-    {"otapin", "Set the persistent recovery WPA2/HTTP credential (serial console only).", true,
-     cmdOtaPin, "Usage: otapin <12..63 printable characters> | otapin clear confirm", true},
+    {"otapin", "Set the recovery Wi-Fi (WPA2) and HTTP passwords (serial console only).", true,
+     cmdOtaPin, "Usage: otapin <wifi-password> <http-password> | otapin clear confirm", true},
     {"otawrite", "Stage exact OTA members over encrypted Bluetooth.", true,
      cmdOtaWrite,
      "Usage: otawrite begin <candidate|manifest> <size> <sha256> | status | finish | abort", true},

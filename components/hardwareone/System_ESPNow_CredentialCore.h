@@ -1,5 +1,6 @@
 #pragma once
-// The credential block of a remote command (CMD, 50) and of USER_SYNC (56):
+// The credential block of a remote command (CMD, 50), of USER_SYNC (56) and
+// of a pushed FILE_START (110):
 // ESP-NOW 1.0 step 9 (DESIGN 5.3, owner answer E29). Pure: no radio, no
 // account store, so the host tests run this file as is.
 //
@@ -27,6 +28,9 @@
 //               to create, kind 0), then one flags byte (bit 0: the account is
 //               an admin on the sender; bits 1-7 sent 0, ignored). Bytes after
 //               the flags are ignored.
+//   FILE_START = its 12-byte header and the name, then nothing or one kind 0
+//               block (a push's account on the receiving device) that ends
+//               the payload (ARTEX #49, v4h_file_start).
 //
 // A payload that breaks any of these rules is answered kBadRequest on its ACK
 // (the parse runs in the receive handler, before the frame is accepted). A

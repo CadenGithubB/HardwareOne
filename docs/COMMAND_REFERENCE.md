@@ -133,14 +133,14 @@ Legend: **A** = requires admin &nbsp; **S** = requires super admin
 
 | Command | | Description |
 | ------- | :-: | ----------- |
-| `certgen` | S | Generate self-signed HTTPS certificate: [rsa] (default: ECDSA P-256)<br/>`Usage: certgen [rsa] Default: ECDSA P-256 (~1s). Use 'certgen rsa' for RSA-2048 (~30-60s).` |
+| `certgen` | S | Generate a self-signed HTTPS certificate, replacing the current one: [rsa] (default: ECDSA P-256). Used at the next web server start: reboot (from the web UI), or closehttp + openhttp from serial or the OLED.<br/>`Usage: certgen [rsa] Default: ECDSA P-256 (~1s). Use 'certgen rsa' for RSA-2048 (~30-60s).` |
 | `certinfo` |  | Show HTTPS certificate details. |
 | `closehttp` | A | Stop HTTP server; it stays off across later WiFi joins until openhttp. |
 | `closewifi` | A | Disconnect from WiFi (also stops HTTP server + web output to free heap). |
 | `httpstatus` |  | Show HTTP server status. (add 'json' for JSON output) |
 | `ntpstatus` |  | Show NTP configuration and sync state. |
 | `ntpsync` |  | Sync time with NTP server. |
-| `openhttp` | A | Start HTTP server. |
+| `openhttp` | A | Start the web server: HTTPS on 443 with port 80 redirecting when httpsenabled is 1 (left off with an error if HTTPS cannot start), else plain HTTP. |
 | `openwifi` | A | Connect to WiFi: [--best \| --index <N> \| --saved-id <id>] (default: best; ids come from a screen's saved list and are valid for this boot only)<br/>`Usage: openwifi [--best \| --index <1..N> \| --saved-id <id>]` |
 | `radiopower` | A | Power the whole 2.4GHz radio on/off (airplane mode; also stops/restores ESP-NOW; runtime only, not persisted): [on\|off\|toggle]<br/>`Usage: radiopower [on\|off\|toggle]` |
 | `wifiadd` | A | Add WiFi network: <ssid> <pass> [priority] [hidden]<br/>`Usage: wifiadd <ssid> <pass> [priority] [hidden0\|1]` |
@@ -251,7 +251,7 @@ Legend: **A** = requires admin &nbsp; **S** = requires super admin
 | `espnowsaturation` |  | Show ESP-NOW link saturation: frames/sec, stream-queue depth, drops, ACK RTT (rolling 30s). |
 | `espnowsaturationreset` |  | Clear the saturation rolling window (use before a stress test). |
 | `espnowsend` |  | Send message to one peer, relayed over multiple hops if it is out of radio range: 'espnowsend [json] <name_or_mac> <message>'. Requires ESP-NOW encryption enabled. (async send; delivery only, no reply)<br/>`Usage: espnowsend [json] <name_or_mac> <message> Requires ESP-NOW encryption (set a mesh passphrase first); plaintext send was removed. Leading 'json' flag returns {schema,ok,msgId} for delivery-status polling ("queued":true while it waits). Returns OK when sent, or queued until the session with the peer opens (sent then, or failed after 5 s; up to 4 wait per peer); one-way message, no result comes back. Out-of-range peers are reached via relays when a route exists ('espnowmeshroutes'); a relayed message is split at ~146 chars per piece instead of ~200.` |
-| `espnowsendfile` | A | Send file: 'espnowsendfile <name_or_mac> "<filepath>"'. Works direct or through an ESP-NOW mesh route; routed data is sent one ACKed chunk at a time. Waits for the receiver's answer: Stored, Error (not stored, with the reason) or Unknown.<br/>`Usage: espnowsendfile <name_or_mac> "<filepath>" Blocks until the receiver answers (up to about 10 s after the last chunk). 'Stored' means the receiver checked the file's CRC and renamed it into its /espnow/received/<sender>/ inbox; 'Error: ... not stored' names the reason (refused, no slot, too large, incomplete, crc_mismatch, io_error, ...); 'Unknown' means no answer came, so check the inbox before sending again. File names over 96 bytes (63 on a LittleFS inbox) are refused, never cut.` |
+| `espnowsendfile` | A | Send file; user/pass are an account ON THE RECEIVER: 'espnowsendfile <name_or_mac> <target-user> <target-pass> "<filepath>"'. Works direct or through an ESP-NOW mesh route; routed data is sent one ACKed chunk at a time. Waits for the receiver's answer: Stored, Error (not stored, with the reason) or Unknown.<br/>`Usage: espnowsendfile <name_or_mac> <target-user> <target-pass> "<filepath>" The receiver checks the login (any account but a guest) and takes up to 1 MB of pushed files per sender: a file over 1 MB, or one that would take this device's inbox there over 1 MB, is refused. Without the user and password the receiver takes the file only when it asked for it (espnowfetch) or from its bond partner. Blocks until the receiver answers (up to about 10 s after the last chunk). 'Stored' means the receiver checked the file's CRC and renamed it into its /espnow/received/<sender>/ inbox; 'Error: ... not stored' names the reason (refused, no slot, too large, incomplete, crc_mismatch, io_error, ...); 'Unknown' means no answer came, so check the inbox before sending again. File names over 96 bytes (63 on a LittleFS inbox) are refused, never cut.` |
 | `espnowsensorbroadcast` |  | Enable/disable all sensor ESP-NOW communication: 'espnowsensorbroadcast <on\|off>'.<br/>`Usage: espnowsensorbroadcast [on\|off]` |
 | `espnowsensorbroadcastinterval` | A | Set sensor broadcast interval: <100-10000 ms><br/>`Usage: espnowsensorbroadcastinterval <100..10000>` |
 | `espnowsensorreq` | A | Hand-send a SENSOR_REQ to a paired worker, or to a bond partner through the bond master that forwards for it ('<partner> via <bond master>').<br/>`Usage: espnowsensorreq <MAC\|name> [via <MAC\|name>] <sensors> <mode> <intervalMs> <leaseMs> sensors: names, comma separated (tof,imu), 'all', or a mask (0x6). mode: subscribe\|sub\|0, unsubscribe\|unsub\|1, oneshot\|once\|2. A forwarded partner: its name and 'via' the bond master (espnowforwardlinks lists them); its name alone when it is not paired here. The bond master needs 'bondforward on' and forwards only the sensors it names (bondforward sensors). Refused when the session shows the device has no sensors in its build (or, 'via', no bond mode).` |
@@ -327,7 +327,7 @@ Legend: **A** = requires admin &nbsp; **S** = requires super admin
 | `mqttcacertpath` | A | CA cert path [path\|clear]<br/>`Usage: mqttcacertpath [path\|clear]` |
 | `mqttdiscoveryprefix` | A | HA discovery prefix [prefix]<br/>`Usage: mqttdiscoveryprefix [prefix]` |
 | `mqttexternalsensors` |  | List external sensor data (add 'json' for JSON output) |
-| `mqtthost` | A | MQTT broker host [hostname]<br/>`Usage: mqtthost [hostname]` |
+| `mqtthost` | A | MQTT broker host [hostname\|ip]<br/>`Usage: mqtthost [hostname\|ip]` |
 | `mqttpassword` | A | MQTT password [pass\|clear]<br/>`Usage: mqttpassword [password\|clear]` |
 | `mqttport` | A | MQTT broker port [port]<br/>`Usage: mqttport [port]` |
 | `mqttpublishapds` | A | Publish APDS [0\|1]<br/>`Usage: mqttpublishapds [0\|1]` |
@@ -344,7 +344,7 @@ Legend: **A** = requires admin &nbsp; **S** = requires super admin
 | `mqttstatus` |  | Show MQTT status (add 'json' for JSON output) |
 | `mqttsubscribeexternal` | A | External subscriptions [0\|1]<br/>`Usage: mqttsubscribeexternal [0\|1]` |
 | `mqttsubscribetopics` | A | Subscribe topics [topics]<br/>`Usage: mqttsubscribetopics [topic1,topic2,...]` |
-| `mqtttlsmode` | A | TLS mode [0\|1\|2]<br/>`Usage: mqtttlsmode [0\|1\|2\|none\|tls\|verify]` |
+| `mqtttlsmode` | A | TLS mode [0\|2]<br/>`Usage: mqtttlsmode [0\|2\|none\|tls\|verify]` |
 | `mqttuser` | A | MQTT username [user\|clear]<br/>`Usage: mqttuser [username\|clear]` |
 | `openmqtt` | A | Start MQTT client |
 
@@ -843,7 +843,7 @@ _`relayCommands` has `#if` alternatives in `BLE_PhonePipe.cpp`; this table is th
 | `stt` |  | Local continuous or bounded speech-to-text with private session-owned results.<br/>`Usage: stt start \| record [1..20 seconds] \| status [id] \| stop\|cancel\|result\|next\|draft <id> \| ack <id> <sequence>` |
 | `sttdetector` |  | Show available microphone-path and speech-detector (floors, percentile) tuning in effect.<br/>`Usage: sttdetector (onboard: sttautogain, pdmamplify, pdmhpf, sttspeechfloor, sttsilencefloor, sttnoisepercentile, sttdecisionpre, sttdecisionmod, sttdecisionhold; glasses: sttg2autogain, sttg2speechfloor, sttg2silencefloor, sttg2noisepercentile, sttg2decisionpre, sttg2decisionmod, sttg2decisionhold)` |
 | `sttperf` |  | STT pacing/profiling per segment (timings and CPU only, never text).<br/>`Usage: sttperf [show\|clear\|log on\|off\|stages [all\|clear]]` |
-| `sttraw` | A | Save the raw microphone input of continuous STT sessions to /sd/STT Raw for bench replay.<br/>`Usage: sttraw [status\|on\|off] (on arms the next continuous session; not kept across reboot)` |
+| `sttraw` | A | Save the raw microphone input of continuous STT sessions to /sd/stt_raw for bench replay.<br/>`Usage: sttraw [status\|on\|off] (on arms the next continuous session; not kept across reboot)` |
 | `sttvocab` |  | Speech vocabulary: names and terms with their display spelling (/sd/models/stt/user_vocab.tsv, else /STT Models/ on LittleFS).<br/>`Usage: sttvocab [list] \| add DISPLAY[\|spoken] \| remove <spoken> \| reload (edits need an administrator)` |
 
 ## espsr
@@ -1149,7 +1149,7 @@ _`relayCommands` has `#if` alternatives in `BLE_PhonePipe.cpp`; this table is th
 | `devicename` | A | Get/set the device name (ESP-NOW name, Bluetooth name, Wi-Fi hostname): 'devicename [name\|clear]'.<br/>`Usage: devicename [<name>\|clear] (1-31 letters, digits and '-'; not starting or ending with '-'; not clear/all/json/none or a MAC address; 'clear' while ESP-NOW is stopped)` |
 | `displayrequireauth` | S | Require auth for display: <0\|1><br/>`Usage: displayrequireauth <0\|1>` |
 | `httpautostart` | A | Auto-start HTTP server at boot and on any later WiFi join (unless closehttp was run since the last openhttp): <0\|1><br/>`Usage: httpautostart <0\|1>` |
-| `httpsenabled` | A | Enable/disable HTTPS: <0\|1> (reboot required)<br/>`Usage: httpsenabled <0\|1>` |
+| `httpsenabled` | A | HTTPS for the web UI: <0\|1> (off by default; applies at the next web server start: reboot, or closehttp + openhttp from serial or the OLED; with 1 a failed HTTPS start leaves the web UI off)<br/>`Usage: httpsenabled <0\|1>` |
 | `ntpserver` | A | Set NTP server: <hostname><br/>`Usage: ntpserver <host>` |
 | `oledclihistorysize` | A | Set OLED CLI history size: <10..100><br/>`Usage: oledclihistorysize <10..100>` |
 | `outserial` | A | Set serial output: <0\|1> [persist\|temp]<br/>`Usage: outserial <0\|1> [persist\|temp]` |
@@ -1223,14 +1223,14 @@ _`relayCommands` has `#if` alternatives in `BLE_PhonePipe.cpp`; this table is th
 
 ## image
 
-> Captures stills from the camera and manages the saved photo library. capture grabs a frame and saves it as a JPG (target storage chosen by argument: littlefs/lfs, sd, or both; default follows the cameraStorageLocation setting), and requires a camera sensor that is both compiled in and enabled -- on boards with no camera the capture simply fails. images lists saved photos with sizes and storage stats (add sd to list the card, json for app/BLE output); imagedelete "<path>" removes one (path must be quoted). imagesend transmits a photo to another device over ESP-NOW: imagesend <device> "<path>" resolves the device by name or MAC and sends the named file (path required).
+> Captures stills from the camera and manages the saved photo library. capture grabs a frame and saves it as a JPG (target storage chosen by argument: littlefs/lfs, sd, or both; default follows the cameraStorageLocation setting), and requires a camera sensor that is both compiled in and enabled -- on boards with no camera the capture simply fails. images lists saved photos with sizes and storage stats (add sd to list the card, json for app/BLE output); imagedelete "<path>" removes one (path must be quoted). imagesend transmits a photo to another device over ESP-NOW, resolving the device by name or MAC (path required): imagesend <device> <target-user> <target-pass> "<path>" reaches any mesh device (the login is an account on the receiver; photos over 1 MB are refused), and imagesend <device> "<path>" without a login reaches only the bond partner (up to 4 MB).
 
 | Command | | Description |
 | ------- | :-: | ----------- |
 | `capture` |  | Capture and save image: capture [littlefs\|lfs\|sd\|both]<br/>`Usage: capture [littlefs\|lfs\|sd\|both]` |
 | `imagedelete` | A | Delete image: imagedelete "<path>"<br/>`Usage: imagedelete "<path>"` |
 | `images` |  | List saved images: images [littlefs\|lfs\|sd] [json]<br/>`Usage: images [littlefs\|lfs\|sd] [json]` |
-| `imagesend` | A | Send image via ESP-NOW: imagesend <device> "<path>" (waits for the receiver's answer: Stored, Error or Unknown)<br/>`Usage: imagesend <device> "<path>" Blocks until the receiver answers; a stored image is in the peer's /espnow/received/ inbox. An error names why it was not stored; Unknown means no answer came (check the inbox).` |
+| `imagesend` | A | Send image via ESP-NOW: imagesend <device> "<path>" (bond partner only) or imagesend <device> <target-user> <target-pass> "<path>" (an account ON THE RECEIVER; any mesh device) (waits for the receiver's answer: Stored, Error or Unknown)<br/>`Usage: imagesend <device> "<path>" imagesend <device> <target-user> <target-pass> "<path>" Without a login only the bond partner takes the photo (up to 4 MB). With one, the receiver checks it (any account but a guest) and refuses a photo over 1 MB, or one that would take this device's inbox there over 1 MB, as too_large. Blocks until the receiver answers; a stored image is in the peer's /espnow/received/ inbox. An error names why it was not stored; Unknown means no answer came (check the inbox).` |
 
 ## map
 
@@ -1306,13 +1306,13 @@ _`liveAudioCommands` has `#if` alternatives in `System_LiveAudio.cpp`; this tabl
 
 ## ota
 
-> Native ESP-IDF signed OTA support. otastatus reports the journal, partition identity, staged pair, and last result. A superadmin sets a persistent recovery credential with otapin - on the physical serial console only, because it decides whether recovery can be reached at all - then uploads /system/ota/candidate.part and manifest.part, validates and journals them with otastage confirm, then uses otaupdate confirm to reboot into the immutable factory recovery updater. otarecovery confirm enters the same authenticated recovery image for a direct upload when the main filesystem cannot stage an image; its explicit allow-downgrade option is required for older signed releases. otacancel replaces a staged request safely, and otaack <result-sequence> confirm acknowledges exactly the durable result that was reviewed. Mutating OTA commands are forbidden from automations and require the opt-in 16 MB OTA partition layout.
+> Native ESP-IDF signed OTA support. otastatus reports the journal, partition identity, staged pair, and last result. A superadmin sets the recovery Wi-Fi and HTTP passwords with otapin - on the physical serial console only, because it decides whether recovery can be reached at all - then uploads /system/ota/candidate.part and manifest.part, validates and journals them with otastage confirm, then uses otaupdate confirm to reboot into the immutable factory recovery updater. otarecovery confirm enters the same authenticated recovery image for a direct upload when the main filesystem cannot stage an image; its explicit allow-downgrade option is required for older signed releases. otacancel replaces a staged request safely, and otaack <result-sequence> confirm acknowledges exactly the durable result that was reviewed. Mutating OTA commands are forbidden from automations and require the opt-in 16 MB OTA partition layout.
 
 | Command | | Description |
 | ------- | :-: | ----------- |
 | `otaack` | A | Acknowledge the durable OTA result after reviewing it.<br/>`Usage: otaack <result-sequence> confirm` |
 | `otacancel` | A | Cancel a staged request before recovery boot is armed.<br/>`Usage: otacancel confirm` |
-| `otapin` | A | Set the persistent recovery WPA2/HTTP credential (serial console only).<br/>`Usage: otapin <12..63 printable characters> \| otapin clear confirm` |
+| `otapin` | A | Set the recovery Wi-Fi (WPA2) and HTTP passwords (serial console only).<br/>`Usage: otapin <wifi-password> <http-password> \| otapin clear confirm` |
 | `otarecovery` | A | Reboot into authenticated recovery for direct upload.<br/>`Usage: otarecovery confirm [allow-downgrade]` |
 | `otaresetjournal` | A | Serial-only repair of the two OTA transaction keys.<br/>`Usage: otaresetjournal confirm` |
 | `otastage` | A | Validate and journal uploaded candidate.part + manifest.part.<br/>`Usage: otastage confirm [allow-downgrade]` |
@@ -1491,7 +1491,7 @@ _`otaCommands` has `#if` alternatives in `System_OTA.cpp`; this table is the fir
 | `eirequirelabels` | A | Set Edge Impulse require-labels flag<br/>`Usage: eirequirelabels <0\|1>` |
 | `espnowautostart` | A | Start ESP-NOW at boot<br/>`Usage: espnowautostart <0\|1>` |
 | `espnowcaptureskipheartbeats` | A | Omit heartbeat frames from the ESP-NOW capture<br/>`Usage: espnowcaptureskipheartbeats <0\|1>` |
-| `espnowcapturetosd` | A | Capture ESP-NOW frames to the SD card<br/>`Usage: espnowcapturetosd <0\|1> Needs an SD card mounted; frames are appended as they arrive.` |
+| `espnowcapturetosd` | A | Capture ESP-NOW frames to the SD card<br/>`Usage: espnowcapturetosd <0\|1> Needs an SD card mounted. Sent frames and frames received from paired devices are saved; capture stops at 64 MB per boot.` |
 | `eventlog` | A | Enable/disable the structured event-history log (events.log)<br/>`Usage: eventlog <0\|1> One line per system event, durable across reboots. Display/behavior unaffected.` |
 | `g2holdaction` | A | Set what a ring/temple hold on a HW1 lens page does<br/>`Usage: g2holdaction [0\|1] 0 = Off, 1 = QuickNote; a page with its own hold handler always gets the hold first` |
 | `g2holdsource` | A | Set which hold starts the hold action<br/>`Usage: g2holdsource [0\|1] 0 = ring only, 1 = ring + temples; glasses firmware that reports no hold source accepts any` |

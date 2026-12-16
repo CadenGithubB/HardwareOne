@@ -1,0 +1,9 @@
+# Classic-ESP32 delta of the opt-in encryption overlay; ESP-IDF layers it after
+# config/sdkconfig.security_fe.defaults on esp32 only (the .<target> rule).
+#
+# The ESP32 bootloader starts at 0x1000, so only 32 KB fit below the 0x9000
+# table, and it is already ~26 KB without flash encryption. Measured: at
+# warning level the encrypting bootloader was 0x8120 (288 bytes over), so
+# bootloader logs are error-level only (the first-boot encryption progress is
+# not printed). If it still does not fit, ESP-IDF's size check fails the build.
+CONFIG_BOOTLOADER_LOG_LEVEL_ERROR=y

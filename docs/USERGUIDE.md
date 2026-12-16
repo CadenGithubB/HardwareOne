@@ -1,4 +1,4 @@
-# Hardware One v1.0.0 - User Guide
+# Hardware One v1.1.0 - User Guide
 
 This is the full reference for Hardware One. It covers every subsystem, all CLI commands, configuration options, and how the major features work. For initial setup, see the [Quick Start Guide](QUICKSTART.md).
 
@@ -41,7 +41,7 @@ Feature flags are declared, with their defaults, in `components/hardwareone/Syst
 | `WEB_FEATURE_LEVEL` | How much of the web UI is compiled: `0`=disabled, `1`=core UI, `2`=standard modules, `3`=all modules, `4`=custom |
 | `DISPLAY_TYPE` | Which panel driver is compiled: `0`=none, `1`=SSD1306 OLED, `2`=generic ST7789 TFT, `3`=generic ILI9341 TFT, `4`=ST7789 240×240 LCD of the ESP32-P4X-EYE, `5`=HX8394 720×1280 DSI panel of the Waveshare ESP32-P4 Touch LCD 5. `4` and `5` are set by those boards' feature files. SSD1306 is the tested path for the other boards; `2` and `3` are example branches without board wiring, and a saved configuration that selects them is refused at compile time |
 | `INPUT_DEVICE_TYPE` | Which physical input controller is compiled, mutually exclusive: `0`=none, `1`=Seesaw gamepad, `2`=ANO rotary encoder, `3`=GPIO wheel and buttons (ESP32-P4X-EYE), `4`=GT911 touch panel (Waveshare ESP32-P4 Touch LCD 5), `5`=the motion sensor (taps are buttons, tilt is the joystick; needs the IMU, either chip). `3` and `4` are set by those boards' feature files |
-| `ENABLE_HTTPS` | Set to `1` for TLS on the web server; certs in `/system/certs/`. Runtime toggle: `httpsenabled` |
+| `ENABLE_HTTPS` | Compiles HTTPS (TLS) support into the web server; certs in `/system/certs/`. In the shared defaults; a board or configuration short of flash sets it to `0`. Compiled in is not turned on: the web UI stays plain HTTP until `httpsenabled 1` (see [HTTPS](#https)) |
 | `ENABLE_MAPS` | Set to `1` to build offline maps and waypoints |
 | `ENABLE_GAMES` | Set to `1` with `ENABLE_WEB_GAME_DARKROOM=1` to build A Dark Room and its browser launcher |
 | `ENABLE_ESP_SR` | Set to `1` to build ESP-SR voice: WakeNet wake word + MultiNet command grammar |
@@ -159,6 +159,53 @@ Which pages exist depends on the per-page compile gates (`CUSTOM_ENABLE_WEB_*` w
 Authentication is required; `/login` and `/register` are the unauthenticated entry points. Credentials are created on first boot via the setup wizard, or later with the `users` CLI commands.
 
 > There is no **Pair** page. Pairing and bonding are run from the ESP-NOW page.
+
+### HTTPS
+
+HTTPS is off until you turn it on. A build with `ENABLE_HTTPS` has the code, but the web UI is
+plain HTTP on port 80 until an admin sets `httpsenabled 1` (or picks **HTTPS** under **Web Mode**
+in the first-boot setup).
+
+**Turning it on**
+
+1. `certgen` (super admin) makes a self-signed certificate: ECDSA P-256 by default, `certgen rsa`
+   for RSA-2048. You can skip this step: if no certificate exists when the server starts, the device
+   makes one itself.
+2. `httpsenabled 1`.
+3. Reboot. From serial or the OLED CLI, `closehttp` then `openhttp` also works; from the web UI
+   reboot instead, because `closehttp` there ends the web UI until a reboot.
+4. Open `https://<device IP>/`. `certinfo` shows the certificate's dates.
+
+**The browser warning.** The certificate is self-signed, so every browser warns that the
+connection is not private the first time. Check that the address is your device's, then accept
+the certificate once per browser. Running `certgen` again makes a new certificate, and the browser
+asks again.
+
+**Port 80.** While HTTPS runs, port 80 serves nothing but a redirect: every `http://` request is
+answered with `308` to the same path on `https://`. The server also sends an HSTS header (one day),
+but browsers ignore it for IP addresses and for self-signed certificates, so the port 80 redirect is
+what moves them to HTTPS.
+
+**The Migration Tool.** The tool talks to the device from its own page, so the browser cannot show
+you the certificate warning there; the request just fails. Open `https://<device IP>/` in the same
+browser first and accept the certificate, then give the tool the `https://<device IP>` address.
+A plain IP or `http://` address does not work: the tool's requests cannot follow the port 80
+redirect.
+The first-boot **Import from Backup** server is plain HTTP, because a new device has no
+certificate yet.
+
+**If HTTPS cannot start.** With `httpsenabled 1` the device serves HTTPS or nothing: it never falls
+back to plain HTTP. If the certificate is missing (and making one failed), the key does not match the
+certificate, or the TLS server does not start, the web UI stays **off**. Serial, the OLED (on a
+build with a display) and the event log say so, and `openhttp` replies with the reason. Fix it without the web UI, from serial or
+the OLED CLI:
+
+- `certgen`, then `openhttp`, to make a new certificate and start again, or
+- `httpsenabled 0`, then `openhttp` (or reboot), to go back to plain HTTP.
+
+To turn HTTPS off on purpose, `httpsenabled 0` and reboot (or `closehttp` + `openhttp` from serial or the OLED). Only if you opened the device by a host
+name with a certificate the browser trusts can the browser have kept the HSTS header; it then asks
+for `https://` for up to a day, so clear the site's data or wait.
 
 ---
 
@@ -501,8 +548,9 @@ filesystem and NVS before anything is mounted (up to a few minutes; it resumes
 if power is lost) and then runs first-time setup. Firmware and the speech model
 stay. It does not wipe the SD card apart from `/sd/stt/u*`, so remove or wipe
 the card yourself, and on boards with a radio companion chip (P4) that chip
-keeps the WiFi network it last joined. The `otapin` recovery credential is
-erased with the rest; set it again on a recovery-OTA device you keep. The
+keeps the WiFi network it last joined. The recovery credential (the two
+passwords `otapin` sets) is erased with the rest; set it again on a
+recovery-OTA device you keep. The
 command is refused over the web, Bluetooth and MQTT and while a new firmware
 is in OTA health probation. It has not been run on hardware yet.
 
@@ -546,7 +594,13 @@ name, so this is what lets the Headless Node and Meshed Node presets start it. C
   recovery credential, so it needs `HW1_ALLOW_FULL_ERASE=1` in front, and the
   plain `flash` is refused there: install with
   `migration-flash` (`encrypted-migration-flash` on `feathers3_fe`) and then
-  `setpin`, steps 3-4 of [OTA_DEVICE_SETUP.md](OTA_DEVICE_SETUP.md).
+  set the recovery credential, steps 3-4 of
+  [OTA_DEVICE_SETUP.md](OTA_DEVICE_SETUP.md): on the updater console
+  `setpsk <wifi password>` and `setpin <different http password>`, or in the
+  main app `otapin <wifi-password> <http-password>`. Each is 12 to 63 printable
+  characters with no spaces and the two must differ; the recovery network
+  starts only when both are set (updater 1.2.0 or later), and host tools use
+  the HTTP password.
 
 ---
 
@@ -625,9 +679,17 @@ imports it onto another device. Requires WiFi and the HTTP server
   `debug.json` and, once a notification level was changed, `notifications.json`; the others
   carry the accounts (with `boot_anchors.json` and the per-user settings), the automations, the
   ESP-NOW device list, the TLS certificates and the maps.
-- **Import** - `/api/restore`, or choose **Import from Backup** at first boot. In the first-boot flow the device brings up WiFi, prints its IP, and waits for you to send the `.hwbackup` from another device's migration tool; you then confirm on the OLED or serial. A backup without a device name asks for one (the same prompt as Basic Setup) before anything is written.
-  Before the Yes/No prompt (default No) the device shows the bundle's claimed hostname and board, the bytes it received, the first 8 hex of their SHA-256, and whether the bundle's fingerprint matched this board ("this device"), did not ("other device", credentials skipped), or was missing ("no fingerprint: accounts and certificates will not be restored"). A bundle without a fingerprint is handled like one from another device: the Migration Tool must force it, the accounts and everything in `/system/certs` (TLS certificates, keys and CA files) are left out, and the next boot asks for new login credentials. Compare with your file: `wc -c <file>.hwbackup` and the first 8 hex of `shasum -a 256 <file>.hwbackup`. They match only if the file was sent unchanged; a forced cross-device upload has a `force` flag added, so the device says they will not match and you check the source and board instead.
+  These hold the device's secrets (WiFi and mesh passwords, tokens, password records, TLS keys), so
+  the tool asks for a passphrase (at least 12 characters, typed twice) and saves the `.hwbackup`
+  encrypted with it (PBKDF2-SHA256, AES-256-GCM). Keep the passphrase: without it the file cannot be
+  restored. The tool needs a page that offers WebCrypto: open it as a local file or from
+  `http://localhost`, not from a plain `http://` address. A device with HTTPS on needs its
+  certificate accepted in the same browser first and its `https://` address in the tool (see
+  [HTTPS](#https)).
+- **Import** - `/api/restore`, or choose **Import from Backup** at first boot. In the first-boot flow the device brings up WiFi, prints its IP and an 8-digit restore code, and waits for you to send the `.hwbackup` from another device's migration tool; you open the file in the tool and enter its passphrase (the tool decrypts it in the browser and sends the device the backup itself), enter the IP and the code, and then confirm on the OLED or serial. A file from an earlier tool that is not encrypted still opens, marked as not encrypted. Without the right code the device refuses the upload; after 10 wrong codes it stops taking uploads until you type `newcode` on serial (or go back and choose Import from Backup again), which shows a new code. If the device says a backup is already staged when you did not just send one, answer No. A backup without a device name asks for one (the same prompt as Basic Setup) before anything is written.
+  Before the Yes/No prompt (default No) the device shows the bundle's claimed hostname and board, the bytes it received, the first 8 hex of their SHA-256, and whether the bundle's fingerprint matched this board ("this device"), did not ("other device", credentials skipped), or was missing ("no fingerprint: accounts and certificates will not be restored"). A bundle without a fingerprint is handled like one from another device: the Migration Tool must force it, the accounts and everything in `/system/certs` (TLS certificates, keys and CA files) are left out, and the next boot asks for new login credentials. Check that the hostname and board shown are the device you exported from. The size and hash are of what the tool sent (the decrypted bundle), not of the encrypted `.hwbackup` file, so they do not match the file on disk.
   A bundle exported by newer firmware (`formatVersion` above 1) is refused before anything is staged; update this device's firmware first. A bundle without `formatVersion` is read as format 1. `versions` shows the format this firmware writes (`Backup bundle format`).
+  "This device" is decided by the bundle's fingerprint, which comes from the device's at-rest key: the eFuse MAC and the flash chip's unique ID, or, on a board whose flash ID cannot be read, a random key kept in NVS. `factoryreset all` or a full flash erase (esptool `erase_flash`) erases NVS, so a board without a readable flash UID then counts as another device for its older backups (accounts and certificates are left out).
 
 This is the fastest way to stand up a replacement board with an existing
 device's settings, and the reason a factory reset is not a catastrophe if you
@@ -991,14 +1053,25 @@ A group command says how many devices it left out: `Skipped 1 device(s) whose ro
 What was accepted is stored on this device and survives a restart. It is cleared for a peer when the peer is unpaired or revoked, and when a different identity key appears at its address. The lists that show a peer's room (`espnowdevices`, `espnowrooms`, `espnowfind`, the web Metadata tab, the OLED and glasses device lists) show the announced room and mark it (`[pending: ...]`, `(not accepted)` or `?`) while it is not accepted; the web Metadata tab has an **Accept** button.
 
 ### File Transfer
-Files can be transferred between paired devices via the web UI or CLI (`espnowsendfile <name_or_mac> "<filepath>"`, `imagesend` for photos, the OLED file browser's Send). Bond mode uses the same transfer for its settings, manifest and schema.
+Files can be transferred between paired devices via the web UI, the CLI (`espnowsendfile` for any file, `imagesend` for photos) or the OLED file browser's Send. Bond mode uses the same transfer for its settings, manifest and schema.
+
+Both commands have two forms:
+
+| Form | Reaches | Size limit |
+|---|---|---|
+| `espnowsendfile <name_or_mac> <target-user> <target-pass> "<filepath>"`<br>`imagesend <device> <target-user> <target-pass> "<path>"` | any device in the mesh | 1 MB of pushed files per sender |
+| `espnowsendfile <name_or_mac> "<filepath>"`<br>`imagesend <device> "<path>"` (no login) | only your bond partner (and a device that asked for the file) | 4 MB |
+
+The login is an account on the **receiving** device, like `espnowfetch`: any account there except a guest. The receiver checks it with the same lockout as remote commands, and keeps at most 1 MB of pushed files from one sender (a file over 1 MB, or one that would take that sender's inbox over 1 MB, is refused with `too_large`; delete files from `/espnow/received/<sender>/` to make room). It takes one file at a time from each sender. A file sent without a login is taken only when the receiver asked for it (`espnowfetch`, the bond Files page; a device answering an `espnowfetch` sends this form) or comes from its bond partner; `espnowfetch` has no 1 MB limit.
+
+The web device card's **Send File** has username and password fields for the receiver: fill in both for the login form, or leave both empty to send to your bond partner. The OLED file browser's Send now asks for the receiver's login.
 
 A send waits for the receiver's answer and ends in one of three words:
 
 | Word | Meaning |
 |---|---|
 | Stored | the receiver checked the whole file (CRC32) and renamed it into its inbox, `/espnow/received/<sender>/` |
-| Error: ... not stored | the receiver refused it or could not store it; the reason follows: `no_slot` (four transfers already running), `too_large` (over 4 MB, or a name too long), `refused`, `incomplete` (chunks lost), `crc_mismatch`, `io_error` (no room on flash, or the write failed), `timeout` (no answer to the start) |
+| Error: ... not stored | the receiver refused it or could not store it; the reason follows: `no_slot` (four transfers already running, or another file from this sender still arriving), `too_large` (over 4 MB, a pushed file over the 1 MB limit, or a name too long), `refused` (no login, or a login the receiver refused), `incomplete` (chunks lost), `crc_mismatch`, `io_error` (no room on flash, or the write failed), `timeout` (no answer to the start) |
 | Unknown | every part went out but no answer came within 10 s (the receiver went off, or its answer was lost): look in its inbox before sending again |
 
 The send stops at once when the receiver refuses the start, and within one chunk when it cancels a
@@ -1114,6 +1187,7 @@ setting, regardless of which setting it was.
 | `sd_write_failed` | SD went unwritable (once per episode); shown in the notification centre, and as a toast at most once a minute | hint |
 | `fs_low_space` | flash below the log reserve (once per low episode); shown in the notification centre and as a toast | free bytes |
 | `heap_low` | internal RAM free under 25 KB or its largest block under 16 KB (once per low spell, at most once a minute); shown in the notification centre, and as a toast at most once in 10 minutes | free bytes / `largest <bytes>` |
+| `https_start_failed` | HTTPS is on but could not start, so the web UI is off (tried again at each Wi-Fi join); shown in the notification centre, and as a toast at most once in 10 minutes | `https` / reason: `no_filesystem`, `cert_missing`, `cert_mismatch`, `ssl_start_failed` |
 | `setting_changed` | a setting was saved (debug settings included) | the setting's command name (e.g. `bleautostart`) / value |
 | `settings_save_failed` | settings.json write failed; shown in the notification centre, and as a toast at most once a minute | stage / file |
 | `sensor_started` / `sensor_stopped` | sensor came up / stopped (includes Camera) | sensor name |
@@ -1242,7 +1316,7 @@ Configure via the **MQTT** tab in the web UI, or via CLI (single words; there is
 no `mqtt` command with subcommands - the full list is in the
 [mqtt command section](#command-reference) below):
 ```
-mqtthost [hostname]          - Set broker host/IP
+mqtthost [hostname|ip]       - Set broker host name or IP (no mqtt://, no port; IPv6 in [brackets])
 mqttport [port]              - Set broker port (default 1883)
 mqttuser [user|clear]        - Set MQTT username
 mqttpassword [pass|clear]    - Set MQTT password
@@ -1292,7 +1366,7 @@ Retained command refused. Publish commands without retain, and clear the retaine
 ```
 A message on `<base>/command` larger than the client buffer is not run either and answers
 `Command too large: the message, topic included, must fit in the 4096-byte client buffer.` The
-envelope carries the account password, so use TLS to the broker and broker access rules
+envelope carries the account password, so use TLS to the broker (`mqtttlsmode 2`) and broker access rules
 (see [SECURITY.md](../SECURITY.md)).
 
 With `mqttsubscribeexternal 1` and topics in `mqttsubscribetopics`, the device keeps the last value
@@ -1603,11 +1677,11 @@ wifiadd <ssid> <pass> [priority] [hidden]  - Add/save a WiFi network
 wifirm <ssid>                   - Remove a saved network
 wifipromote <ssid>              - Promote network to top priority
 ntpsync                         - Sync time from NTP server
-openhttp                        - Start HTTP/HTTPS web server
+openhttp                        - Start the web server (HTTPS + port 80 redirect when httpsenabled is 1)
 closehttp                       - Stop web server
 httpstatus                      - Show web server status and IP
 certinfo                        - Show HTTPS certificate details
-certgen [rsa]                   - Generate self-signed certificate (default: ECDSA P-256)
+certgen [rsa]                   - Generate a new self-signed certificate (default: ECDSA P-256)
 ```
 
 With auto-reconnect on (`wifiautoreconnect`, the default), a lost connection is
@@ -1635,7 +1709,7 @@ espnowunrevoke <name|mac|keyId> - Lift a revoke ('--all' lifts every one)
 espnowrevoked [json]            - List revoked devices and the keys stored here
 espnowsend <name_or_mac> <msg>  - Send a text message (relayed if the peer is out of range)
 espnowbroadcast <message>       - Broadcast to the whole mesh (flooded, up to the TTL)
-espnowsendfile <name_or_mac> "<path>"      - Send a file to a peer (one answer: Stored, Error: not stored, or Unknown)
+espnowsendfile <name_or_mac> [<user> <pass>] "<path>"   - Send a file to a peer; the login is an account on the peer (any mesh device, 1 MB per sender); without one only the bond partner takes it (up to 4 MB) (one answer: Stored, Error: not stored, or Unknown)
 espnowbrowse [json] <name_or_mac> <user> <pass> ["path"]  - Browse remote filesystem
 espnowfetch [json] <name_or_mac> <user> <pass> "<path>"   - Fetch a file from a peer
 espnowremote [json] <name_or_mac> <user> <pass> <cmd>   - Execute command on peer (one result: its output, Busy, Refused, No answer or No result)
@@ -1780,13 +1854,17 @@ openmqtt                        - Start MQTT client
 closemqtt                       - Stop MQTT client
 mqttstatus                      - Show connection status
 mqttautostart [0|1]             - Auto-connect on boot
-mqtthost [hostname]             - Set broker host/IP
+mqtthost [hostname|ip]          - Set broker host name or IP only (no mqtt://, no port: use
+                                  mqttport; IPv6 in [brackets])
 mqttport [port]                 - Set broker port (default 1883)
 mqttuser [user|clear]           - Set username
 mqttpassword [pass|clear]       - Set password
 mqttbasetopic [topic|auto]      - Set base topic prefix
-mqtttlsmode [0|1|2]             - TLS mode (0=off, 1=TLS without certificate check, 2=TLS + certificate check)
-mqttcacertpath [path|clear]     - CA certificate path
+mqtttlsmode [0|2]               - TLS mode (0=off, 2=TLS + certificate check; 'tls' means 2).
+                                  Mode 2 needs the broker's CA in mqttcacertpath: with no CA
+                                  MQTT does not connect. Mode 1 (no check) was removed
+mqttcacertpath [path|clear]     - CA certificate path: the broker's CA (or its few issuing
+                                  CAs) only; files over 64 KB are refused
 mqttpublishintervalms [ms]      - Sensor publish interval
 mqttdiscoveryprefix [prefix]    - Home Assistant discovery prefix
 mqttpublishwifi [0|1]           - Publish WiFi state
@@ -1985,7 +2063,9 @@ timezone [<name>|<rule>|list]   - Show or set the time zone: a name (America/New
                                   such as EST5EDT,M3.2.0,M11.1.0 or IST-5:30. Daylight time
                                   changes by itself; the rule is what is stored
 httpautostart <0|1>             - Auto-start web server on boot
-httpsenabled <0|1>              - Enable HTTPS (reboot required)
+httpsenabled <0|1>              - HTTPS for the web UI (off by default; applies at the next
+                                  server start: reboot, or closehttp + openhttp from serial
+                                  or the OLED)
 webclihistorysize <1-100>       - Web CLI history buffer size
 oledclihistorysize <10-100>     - OLED CLI history buffer size
 beginwrite                      - Coalesce this source's settings-file writes
@@ -2283,7 +2363,7 @@ without battery monitoring retain their existing unmonitored OTA policy.
 capture [littlefs|lfs|sd|both]  - Capture and save an image
 images [littlefs|lfs|sd] [json] - List saved images
 imagedelete "<path>"            - Delete an image
-imagesend <device> "<path>"     - Send a saved photo (a .jpg in the capture folder) to a peer via ESP-NOW (blocks; fails if the receiver cancels); espnowsendfile sends any other file
+imagesend <device> [<user> <pass>] "<path>"  - Send a saved photo (a .jpg in the capture folder) to a peer via ESP-NOW; the login is an account on the peer (any mesh device, photos up to 1 MB); without one only the bond partner takes it (up to 4 MB) (blocks; fails if the receiver cancels); espnowsendfile sends any other file
 ```
 </details>
 

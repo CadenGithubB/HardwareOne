@@ -1409,7 +1409,7 @@ int wifiScanPrintNamed(int namedCap) {
     for (int j = 0; j < scan.storedNamed; j++) {
       char line[96];
       snprintf(line, sizeof(line), "  %d. %-24.32s  %lddBm  %s",
-               j + 1, sWizardNamedWifi[j], (long)scan.rssi[j],
+               j + 1, LogSafeText(sWizardNamedWifi[j]).c_str(), (long)scan.rssi[j],
                scan.authMode[j] == 0 ? "Open" : "Secured");
       broadcastOutput(line);
     }
@@ -1854,6 +1854,10 @@ bool wizardSaveAndApplySettings(SetupWizardResult& result) {
   if (gSettings.httpAutoStart && gSettings.httpsEnabled) {
     broadcastOutput("[Wizard] HTTPS selected - generating self-signed certificate (ECDSA, ~1s)...");
     broadcastOutput(cmd_certgen(String("")));
+    // The web UI is HTTPS or off from here on (no plain-HTTP fallback).
+    broadcastOutput("[Wizard] Open https://<device IP>/ and accept the browser's self-signed "
+                    "certificate warning once. If HTTPS cannot start, the web UI stays off: "
+                    "run 'certgen' then 'openhttp', or 'httpsenabled 0'.");
   }
 #endif
   discardSetupWizard();

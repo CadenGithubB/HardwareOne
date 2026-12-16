@@ -8,7 +8,7 @@
 // and the drain task. The STT capture task (System_STT) calls SessionBegin,
 // Push and SessionEnd; nothing else touches the ring. Arming is never
 // persisted: it lasts until `sttraw off` or a reboot. Files land in
-// /sd/STT Raw as raw_<id>.pcm (s16le mono) with a raw_<id>.json sidecar.
+// /sd/stt_raw as raw_<id>.pcm (s16le mono) with a raw_<id>.json sidecar.
 //
 // A failure here never fails or delays STT: SessionBegin reports a reason in
 // status and the session runs without recording; a full ring drops whole

@@ -236,7 +236,7 @@ void initAuthIdentityForCurrentTask();
 //   user.delete                    | yes         | yes (account gone)
 //   user.ban                       | yes         | yes (account suspended)
 //   user.unban                     | yes         | no  (usable on next login)
-//   user.changepassword (self)     | no          | yes (except calling session)
+//   user.changepassword (self)     | no          | yes (every web session; other transports but the caller's)
 //   user.resetpassword (by admin)  | no          | yes (kick target everywhere)
 //   login / logout                 | no          | n/a (session itself is the change)
 //

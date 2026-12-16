@@ -1752,7 +1752,7 @@ CredentialCheck checkCredentialAttempt(CommandSource transport, const char* peer
   }
   // The callers wipe their own copies of the password; wipe this one too.
   String secret(password);
-  const bool valid = isValidUser(String(username), secret);
+  const bool valid = isValidUser(String(username), secret, transport == SOURCE_LOCAL_DISPLAY);
   secureClearString(secret);
   credentialAttemptRecord(transport, peer, username, valid);
   return valid ? CredentialCheck::Valid : CredentialCheck::Invalid;
@@ -1766,8 +1766,8 @@ bool validateTransportCredentials(CommandSource transport,
                                   const String& username,
                                   const String& derivedPasswordHash) {
   if (!isFsLockedByCurrentTask()) return false;
-  (void)transport;
-  return userPasswordHashMatches(username, derivedPasswordHash);
+  return userPasswordHashMatches(username, derivedPasswordHash,
+                                 transport == SOURCE_LOCAL_DISPLAY);
 }
 
 void recordTransportLoginResult(CommandSource transport,
@@ -1806,7 +1806,9 @@ bool loginTransport(CommandSource transport, const String& username, const Strin
       return false;
     }
   }
-  const String derived = deriveUserPasswordHash(username, password);
+  // The pattern is accepted only from the display's own login screen.
+  const bool acceptPattern = transport == SOURCE_LOCAL_DISPLAY;
+  const String derived = deriveUserPasswordHash(username, password, acceptPattern);
   FsLockGuard authGuard("users.login_transport");
   if (!authGuard.held && !isFsLockedByCurrentTask()) {
     if (credentialTransport)
@@ -1814,7 +1816,7 @@ bool loginTransport(CommandSource transport, const String& username, const Strin
                          "Authentication store unavailable");
     return false;
   }
-  if (!userPasswordHashMatches(username, derived)) {
+  if (!userPasswordHashMatches(username, derived, acceptPattern)) {
     if (attemptPeer)
       credentialAttemptRecord(transport, attemptPeer, username.c_str(), false);
     if (credentialTransport)
@@ -2076,19 +2078,17 @@ void logoutTransport(CommandSource transport) {
 // ============================================================================
 //
 // Walks every transport's session state and clears any session belonging to
-// `username`. Optionally skips a single web SID (for self-password-change
-// where the user just authenticated with the new password and would be
-// annoyed to be kicked out of the session they're typing into) and/or skips
-// one transport entirely (same reason for serial/oled/bluetooth — those
-// transports use a single session-per-transport model, no SID).
+// `username`. Optionally skips a single web SID and/or one transport entirely
+// (serial/oled/bluetooth use a single session-per-transport model, no SID).
 //
 // Callers:
 //   * cmd_user_delete  → revoke everywhere (account is gone)
 //   * cmd_user_demote  → revoke everywhere (was admin, now isn't —
 //                        existing session was running with admin perms)
-//   * cmd_user_changepassword → revoke everywhere EXCEPT the calling
-//                        session (self-service: credential rotated,
-//                        kick other devices but keep current alive)
+//   * cmd_user_changepassword → revoke every web session, the caller's
+//                        included (a copied cookie must not outlive the
+//                        rotation), and every other transport except the
+//                        calling one (serial/OLED/BLE caller stays in)
 //   * cmd_user_resetpassword  → revoke everywhere (admin reset target's
 //                        password; admin's own session is a different
 //                        user, so no exception needed)
@@ -2430,6 +2430,9 @@ bool applyUserPasswordMutation(JsonDocument& settings, void* opaque) {
   if (!settings.is<JsonObject>()) return false;
   settings["password"] = *context->hashed;
   settings["mustChangePassword"] = context->requireChangeOnNextLogin;
+  // A change or reset revokes the gamepad pattern too: it is a second login
+  // secret, and a reset that left it would not lock out whoever knows it.
+  settings.remove("gamepadPassword");
   return !settings.overflowed();
 }
 
@@ -3175,18 +3178,23 @@ static bool loadStoredPasswordHashes(const String& username, StoredPasswordHashe
   return true;
 }
 
-static bool storedPasswordMatches(const StoredPasswordHashes& stored, const String& derived) {
+static bool storedPasswordMatches(const StoredPasswordHashes& stored, const String& derived,
+                                  bool acceptPattern) {
   if (stored.banned || !stored.haveAccount || derived.length() == 0) return false;
   if (passwordRecordsEqual(derived, stored.text)) return true;
-  if (passwordRecordsEqual(derived, stored.gamepad)) return true;
+  if (acceptPattern && passwordRecordsEqual(derived, stored.gamepad)) return true;
   return false;
 }
 
-String deriveUserPasswordHash(const String& username, const String& password) {
+String deriveUserPasswordHash(const String& username, const String& password,
+                              bool acceptPattern) {
   if (password.length() == 0) return "";
   StoredPasswordHashes stored;
   if (!loadStoredPasswordHashes(username, stored)) return "";
   if (stored.banned || !stored.haveAccount) return "";
+  // The pattern is a display-only secret (4 symbols, short): every other
+  // transport checks the text password alone.
+  if (!acceptPattern) stored.gamepad = String();
   if (stored.text.length() == 0 && stored.gamepad.length() == 0) return "";
   // Each stored record is checked with its own rounds and salt. The result is
   // the record `password` produces: equal to a stored one when it is right.
@@ -3208,22 +3216,24 @@ String deriveUserPasswordHash(const String& username, const String& password) {
   return derived;
 }
 
-bool userPasswordHashMatches(const String& username, const String& derivedHash) {
+bool userPasswordHashMatches(const String& username, const String& derivedHash,
+                             bool acceptPattern) {
   if (!isPasswordRecord(derivedHash.c_str())) return false;
   StoredPasswordHashes stored;
   if (!loadStoredPasswordHashes(username, stored)) return false;
-  return storedPasswordMatches(stored, derivedHash);
+  return storedPasswordMatches(stored, derivedHash, acceptPattern);
 }
 
-// Validate a username/password against the per-user settings file.
-// Checks both 'password' (text) and 'gamepadPassword' (pattern).
+// Validate a username/password against the per-user settings file: the text
+// 'password', and the 'gamepadPassword' pattern only when acceptPattern (the
+// display's own login and re-authentication).
 // The derivation runs outside the filesystem lock; the compare reads the
 // stored hashes again, so a change during the stretch fails closed.
-bool isValidUser(const String& u, const String& p) {
+bool isValidUser(const String& u, const String& p, bool acceptPattern) {
   AuthPerfScope _perf("isValidUser(TOTAL)");
-  const String derived = deriveUserPasswordHash(u, p);
+  const String derived = deriveUserPasswordHash(u, p, acceptPattern);
   if (derived.length() == 0) return false;
-  return userPasswordHashMatches(u, derived);
+  return userPasswordHashMatches(u, derived, acceptPattern);
 }
 
 bool getUserIdByUsername(const String& username, uint32_t& outUserId) {
@@ -4099,17 +4109,18 @@ bool userChangePasswordCore(const String& currentPassword,
     return false;
   }
 
-  // Force-logout the user's OTHER sessions across all transports —
-  // their credentials just rotated. Keep the calling session alive
-  // (they just authenticated with the new password; kicking them
-  // immediately would be bad UX). No clock bump: password change
+  // Force-logout the user's sessions — their credentials just rotated.
+  // Every web session ends, the caller's own included: a cookie copied off
+  // the wire must not survive the change, so a web caller logs in again
+  // (the login page shows the reason). The calling non-web transport
+  // (serial/OLED/BLE) stays signed in. No clock bump: password change
   // does not change permission topology, so auth-derived caches
   // (FileManager etc.) don't need to invalidate. See
   // System_AuthIdentity.h "SISTER PROTOCOL: SESSION REVOCATION"
   // for the bump-vs-revoke decision matrix.
   revokeUserSessions(username,
                      "Your password was changed. Please log in again.",
-                     caller.sid,         // skip current web SID (if any)
+                     String(),           // no web SID is kept
                      caller.transport);  // skip current transport's session
 
   // Audit-log the successful rotation. logCredentialChange always writes to

@@ -34,6 +34,7 @@
 #include "System_Net.h"
 #include <mbedtls/base64.h>
 #include <mbedtls/sha256.h>
+#include <esp_random.h>
 #include <vector>
 
 #include "System_Clock.h"   // when a backup was made: epoch ms and ISO UTC
@@ -53,6 +54,8 @@
 #include "network/wifi/System_WiFiNetworks.h"  // hw1wifijson — network.wifi keys the restore edits
 #include "System_User.h"
 #include "System_Utils.h"
+#include "System_CommandLimits.h"  // CMD_INPUT_MAX: the longest restored automation step
+#include "System_Automation.h"  // automationStepsSecretRefusal: restored steps vetted as `automation add` vets them
 #include "System_Events.h"  // systemEventPost — SYSEVT_BACKUP_CREATED/RESTORED producer
 #if ENABLE_HTTP_SERVER
 #include "WebServer_Server.h"  // auth helpers (makeWebAuthCtx, tgRequireAuth) for backup endpoint
@@ -81,7 +84,8 @@ static constexpr size_t kMigrationPayloadMax = 512 * 1024;
 static void setCorsHeaders(httpd_req_t* req) {
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  httpd_resp_set_hdr(req, "Access-Control-Allow-Headers", "Content-Type, Authorization");
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Headers",
+                     "Content-Type, Authorization, X-HW1-Restore-Code");
 }
 
 static esp_err_t handleCorsOptions(httpd_req_t* req) {
@@ -285,9 +289,13 @@ static void addDirectoryToBackup(JsonObject& files, JsonArray& warnings, const c
     if (entry.isDirectory()) {
       addDirectoryToBackup(files, warnings, path.c_str(), ctx, omitFrom, depth + 1);
     } else {
-      // Include .hwmap, .json, and certificate files
-      const bool wanted = path.endsWith(".hwmap") || path.endsWith(".json") ||
-                          path.endsWith(".pem") || path.endsWith(".crt") || path.endsWith(".key");
+      // Include .hwmap, .json, and certificate files; from the certs folder only
+      // certificate files, the only names a restore accepts there.
+      const bool inCerts = path.startsWith("/system/certs/");
+      const bool wanted = inCerts ? isCertFile(path)
+                                  : (path.endsWith(".hwmap") || path.endsWith(".json") ||
+                                     path.endsWith(".pem") || path.endsWith(".crt") ||
+                                     path.endsWith(".key"));
       const size_t fileSize = entry.size();
       // base64 makes a map a third larger in the bundle than on flash.
       const size_t bundledSize = path.endsWith(".hwmap") ? (fileSize + 2) / 3 * 4 : fileSize;
@@ -727,7 +735,10 @@ static bool restorePathAllowed(const String& path) {
   static const char* const kTrees[] = { HW1_USER_SETTINGS_DIR, "/system/certs", kMapsDir };
   for (const char* tree : kTrees) {
     const size_t n = strlen(tree);
-    if (strncmp(p, tree, n) == 0 && p[n] == '/' && p[n + 1] != '\0') return true;
+    if (strncmp(p, tree, n) == 0 && p[n] == '/' && p[n + 1] != '\0') {
+      // The backup only bundles certificate files from the certs folder.
+      return strcmp(tree, "/system/certs") != 0 || isCertFile(path);
+    }
   }
   return false;
 }
@@ -745,16 +756,87 @@ static AuthContext restoreAuthFor(const String& destination) {
 // device owner and only a super admin can manage the others (owner decision
 // 1.0). The Migration Tool asks for one when a backup has none; a bundle that
 // still has none is refused here, not repaired. Exact, case-sensitive role
-// text, as the command gate reads it.
-static bool restoredRosterHasSuperAdmin(const String& json) {
+// text, as the command gate reads it. Every name must also pass the public
+// username rule exactly as stored (untrimmed): the restore is the one way
+// into the roster that skips account creation, and the web pages print the
+// name. False with `why` set when the roster is refused.
+static bool restoredRosterValid(const String& json, const char** why) {
+  *why = "does not parse";
   PSRAM_JSON_DOC(roster);
   if (deserializeJson(roster, json) || roster.overflowed()) return false;
+  bool haveSuperAdmin = false;
   for (JsonObjectConst account : roster["users"].as<JsonArrayConst>()) {
-    const char* name = account["username"] | "";
-    const char* role = account["role"] | "";
-    if (name[0] && strcmp(role, kRoleSuperAdmin) == 0) return true;
+    const String name = account["username"] | "";
+    String trimmed = name;
+    trimmed.trim();
+    if (trimmed != name || !isValidPublicUsername(name)) {
+      *why = "has an account name outside the username rule (letters, digits, . _ -; no reserved names)";
+      return false;
+    }
+    if (strcmp(account["role"] | "", kRoleSuperAdmin) == 0) haveSuperAdmin = true;
   }
-  return false;
+  *why = "has no superadmin account";
+  return haveSuperAdmin;
+}
+
+// A restored automation runs as its createdBy owner. "system" is the trusted
+// internal identity (the command gate admits it outright), so a bundle naming
+// it is refused; the other reserved names (AuthBypass, bond-admin) come back
+// disabled. A step that takes a password or other secret refuses the file,
+// as `automation add` refuses it: the restore writes the file without that
+// command. So do more than kAutomationsMax automations and a step longer than
+// a command line. False with `why` set when the file is refused.
+static bool vetRestoredAutomations(String& content, const char** why) {
+  PSRAM_JSON_DOC(autos);
+  if (deserializeJson(autos, content) || autos.overflowed()) {
+    *why = "does not parse";
+    return false;
+  }
+  int disabled = 0;
+  JsonArray list = autos["automations"].as<JsonArray>();
+  static_assert(kAutomationsMax == 64, "the refusal below names the limit");
+  if (list.size() > (size_t)kAutomationsMax) {
+    *why = "holds more automations than a device keeps (64)";
+    return false;
+  }
+  for (JsonObject a : list) {
+    String owner = a["createdBy"] | "";
+    owner.trim();
+    if (strcasecmp(owner.c_str(), kSystemUser) == 0) {
+      *why = "has an automation owned by the internal system identity";
+      return false;
+    }
+    JsonArrayConst steps = a["commands"].as<JsonArrayConst>();
+    // A step longer than a command line was never saved by `automation add`;
+    // refusing it first keeps the check's cost bounded on the setup task.
+    auto stepRefused = [](JsonVariantConst step) {
+      if (!step.is<const char*>()) return false;
+      const char* text = step.as<const char*>();
+      return strlen(text) > CMD_INPUT_MAX || automationStepsSecretRefusal(String(text));
+    };
+    const JsonVariantConst command = a["command"];
+    bool secret = stepRefused(command);
+    for (JsonVariantConst step : steps) {
+      if (secret) break;
+      secret = stepRefused(step);
+    }
+    if (secret) {
+      *why = "has an automation step that takes a password or other secret, nests too deep "
+             "or is longer than a command line";
+      return false;
+    }
+    if (isReservedUsername(owner) && (a["enabled"] | true)) {
+      a["enabled"] = false;
+      disabled++;
+    }
+  }
+  if (disabled > 0) {
+    content = "";
+    serializeJsonPretty(autos, content);
+    WARN_STORAGEF("[migrate] %d automation(s) owned by a reserved name were restored disabled",
+                  disabled);
+  }
+  return true;
 }
 
 static bool writeRestoreFilesFromDoc(JsonDocument& doc, bool compatible,
@@ -857,7 +939,15 @@ static bool writeRestoreFilesFromDoc(JsonDocument& doc, bool compatible,
       serializeJsonPretty(kv.value(), content);
     }
 
-    if (compatible && isCertFile(pathStr) && isDeviceCipherText(content)) {
+    if (compatible && isCertFile(pathStr)) {
+      // A backup always seals certificates with this device's key; plain
+      // content would let a hand-edited bundle plant a CA or the HTTPS key.
+      if (!isDeviceCipherText(content)) {
+        ERROR_STORAGEF("[migrate] %s is not sealed by this device - restore refused",
+                       logSafeField(pathStr).c_str());
+        filesErrored++;
+        continue;
+      }
       String decrypted = decryptString(content);
       if (decrypted.length() > 0) {
         content = decrypted;
@@ -867,9 +957,16 @@ static bool writeRestoreFilesFromDoc(JsonDocument& doc, bool compatible,
       }
     }
 
-    if (pathStr == HW1_USERS_JSON_PATH && !restoredRosterHasSuperAdmin(content)) {
-      ERROR_STORAGEF("[migrate] the backup's users.json has no superadmin account - restore refused. "
-                     "Pick a super admin in the Migration Tool and export again.");
+    const char* why = "";
+    if (pathStr == HW1_USERS_JSON_PATH && !restoredRosterValid(content, &why)) {
+      ERROR_STORAGEF("[migrate] the backup's users.json %s - restore refused. "
+                     "Fix the accounts in the Migration Tool and export again.", why);
+      filesErrored++;
+      continue;
+    }
+
+    if (pathStr == HW1_AUTOMATIONS_JSON_PATH && !vetRestoredAutomations(content, &why)) {
+      ERROR_STORAGEF("[migrate] the backup's automations file %s - restore refused", why);
       filesErrored++;
       continue;
     }
@@ -1047,12 +1144,71 @@ bool applyStagedMigrationRestore(const char* deviceName) {
   return true;
 }
 
+// The per-Import restore code: made each time Import from Backup starts (or on
+// 'newcode' at the serial console), shown
+// on serial and the OLED next to the IP, and sent by the Migration Tool as
+// X-HW1-Restore-Code. The device has no accounts yet, so this is what keeps
+// anyone else on the network from staging a backup. A wrong code costs a
+// second; after kRestoreCodeMaxFailures the upload closes until a new code is
+// made. Counted on the one restore httpd task; a new code comes from the setup
+// task, and a request that races it just fails once.
+static char sRestoreCode[9] = {0};
+static uint8_t sRestoreCodeFailures = 0;
+static constexpr uint8_t kRestoreCodeMaxFailures = 10;
+
+static void makeRestoreCode() {
+  snprintf(sRestoreCode, sizeof(sRestoreCode), "%08lu",
+           (unsigned long)(esp_random() % 100000000UL));
+  sRestoreCodeFailures = 0;
+}
+
+const char* migrationRestoreCode() { return sRestoreCode; }
+bool migrationRestoreCodeLocked() { return sRestoreCodeFailures >= kRestoreCodeMaxFailures; }
+void migrationNewRestoreCode() { makeRestoreCode(); }
+
+static bool restoreCodeMatches(httpd_req_t* req) {
+  if (sRestoreCode[0] == '\0') return false;
+  char given[9] = {0};
+  if (httpd_req_get_hdr_value_len(req, "X-HW1-Restore-Code") != 8 ||
+      httpd_req_get_hdr_value_str(req, "X-HW1-Restore-Code", given, sizeof(given)) != ESP_OK) {
+    return false;
+  }
+  uint8_t diff = 0;  // every byte compared: the time does not tell how many matched
+  for (int i = 0; i < 8; i++) diff |= (uint8_t)(given[i] ^ sRestoreCode[i]);
+  return diff == 0;
+}
+
 static esp_err_t handleRestore(httpd_req_t* req) {
   setCorsHeaders(req);
 
   // Gate 2: Check that we're actually accepting restores
   if (gFirstTimeSetupState != SETUP_IN_PROGRESS || !gAcceptingRestore) {
     sendJsonStatus(req, "403 Forbidden", "{\"error\":\"Restore not available. Device must be in first-time setup with Import from Backup selected.\"}");
+    return ESP_OK;
+  }
+
+  // Before anything is read or staged.
+  if (sRestoreCodeFailures >= kRestoreCodeMaxFailures) {
+    sendJsonStatus(req, "403 Forbidden",
+                   "{\"error\":\"Too many wrong restore codes. The device needs a new code "
+                   "before it takes a backup.\",\"restoreCodeLocked\":true}");
+    return ESP_OK;
+  }
+  if (!restoreCodeMatches(req)) {
+    sRestoreCodeFailures++;
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    if (sRestoreCodeFailures >= kRestoreCodeMaxFailures) {
+      broadcastOutput("Too many wrong restore codes: backup upload closed. Type 'newcode' on "
+                      "serial for a new code, or go back and choose Import from Backup again.");
+      sendJsonStatus(req, "403 Forbidden",
+                     "{\"error\":\"Too many wrong restore codes. The device needs a new code "
+                     "before it takes a backup.\",\"restoreCodeLocked\":true}");
+      return ESP_OK;
+    }
+    broadcastOutput("Backup upload refused: wrong or missing restore code.");
+    sendJsonStatus(req, "401 Unauthorized",
+                   "{\"error\":\"Wrong or missing restore code. Enter the 8-digit code the "
+                   "device shows.\",\"restoreCodeRequired\":true}");
     return ESP_OK;
   }
 
@@ -1292,8 +1448,8 @@ static esp_err_t handlePingRestore(httpd_req_t* req) {
 
   // No fingerprint here: the board checks the bundle's own after upload.
   const char* resp = sRestoreAwaitingConfirm
-    ? "{\"ok\":true,\"mode\":\"restore\",\"pendingConfirm\":true}"
-    : "{\"ok\":true,\"mode\":\"restore\",\"pendingConfirm\":false}";
+    ? "{\"ok\":true,\"mode\":\"restore\",\"pendingConfirm\":true,\"restoreCode\":true}"
+    : "{\"ok\":true,\"mode\":\"restore\",\"pendingConfirm\":false,\"restoreCode\":true}";
   httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
   return ESP_OK;
 }
@@ -1329,6 +1485,7 @@ static bool sRestoreUsedHttps = false;
 // it would change working web-server lifecycle code to defend against a state
 // the current architecture cannot reach.
 void startRestoreOnlyHttpServer() {
+  makeRestoreCode();
 #if ENABLE_HTTPS
   // Try HTTPS if enabled and certs are present
   if (gSettings.httpsEnabled && filesystemReady) {
@@ -1347,12 +1504,17 @@ void startRestoreOnlyHttpServer() {
       ssl.prvtkey_len = sRestoreKeyData.length() + 1;
       ssl.port_secure = 443;
       if (httpd_ssl_start(&server, &ssl) == ESP_OK) {
+        secureClearString(sRestoreKeyData);  // the server holds its own copy
         sRestoreUsedHttps = true;
         broadcastOutput("HTTPS server started (restore-only mode)");
         goto restore_register;
       }
+      // Deliberate (owner, 2026-12-15): unlike the main server, the restore
+      // server falls back to HTTP. Nobody is logged in during first-time setup to
+      // run certgen, so staying off would strand Import from Backup; the upload
+      // still needs the restore code.
       broadcastOutput("WARNING: HTTPS failed, falling back to HTTP");
-      sRestoreCertData = ""; sRestoreKeyData = "";
+      sRestoreCertData = ""; secureClearString(sRestoreKeyData);
     }
   }
 #endif
@@ -1425,7 +1587,7 @@ void stopRestoreOnlyHttpServer() {
     if (sRestoreUsedHttps) {
       httpd_ssl_stop(server);
       sRestoreUsedHttps = false;
-      sRestoreCertData = ""; sRestoreKeyData = "";
+      sRestoreCertData = ""; secureClearString(sRestoreKeyData);
     } else
 #endif
     {

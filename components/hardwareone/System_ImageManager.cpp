@@ -711,18 +711,27 @@ const char* cmd_imagedelete(const String& argsInput) {
 const char* cmd_imagesend(const String& argsInput) {
   RETURN_VALID_IF_VALIDATE_CSTR();
   
-  // Parse: <device> "<path>"  (both required — no implicit "send most recent")
+  // Parse: <device> "<path>" or <device> <target-user> <target-pass> "<path>"
+  // (no implicit "send most recent"). Like espnowsendfile: without a login only
+  // the bond partner takes the photo; the login (an account on the receiver)
+  // lets any mesh device take it, up to 1 MB per sender.
+#define IMAGESEND_USAGE \
+  "imagesend <device> \"<path>\" | imagesend <device> <target-user> <target-pass> \"<path>\""
 
   CommandArgs a(argsInput);
-  if (!a.has(1)) {
-    return "Error: invalid arguments — Usage: imagesend <device> \"<path>\"";
+  const bool withLogin = a.has(3);
+  if (!a.has(1) || (a.has(2) && !withLogin)) {
+    return "Error: invalid arguments — Usage: " IMAGESEND_USAGE;
   }
 
   String device = a.arg(0);
+  String recvUser = withLogin ? a.arg(1) : String();
+  String recvPassword = withLogin ? a.arg(2) : String();
   String path;
-  const char* qerr = requireQuotedToken(a, 1, path);
+  const char* qerr = requireQuotedToken(a, withLogin ? 3 : 1, path);
   if (qerr) return qerr;
-  if (a.has(2)) return "Error: unexpected argument — usage: imagesend <device> \"<path>\"";
+  if (a.has(4)) return "Error: unexpected argument — usage: " IMAGESEND_USAGE;
+#undef IMAGESEND_USAGE
 
 #if ENABLE_ESPNOW
   // Without a running ESP-NOW no device resolves.
@@ -752,7 +761,12 @@ const char* cmd_imagesend(const String& argsInput) {
   
   // The receiver's answer decides the reply (1.0 step 7): Stored, Unknown or
   // an error with the reason.
-  const FileSendOutcome out = sendFileToMacResult(mac, photoPath);
+  // With a login the receiver refuses a push over 1 MB (or one that takes this
+  // device's inbox there past 1 MB) as too_large; without one (nullptr) only
+  // the bond partner takes it, up to the 4 MB stream limit.
+  const FileSendOutcome out = sendFileToMacResult(mac, photoPath, kEspNowFileKindFile,
+                                                  withLogin ? recvUser.c_str() : nullptr,
+                                                  withLogin ? recvPassword.c_str() : nullptr);
   if (out.result == FileSendResult::Stored) {
     EXT_RAM_BSS_ATTR static char buf[160];
     snprintf(buf, sizeof(buf), "Stored %s on %s (%lu bytes)", path.c_str(), device.c_str(),
@@ -784,7 +798,7 @@ extern const CommandEntry imageCommands[] = {
   {"capture", "Capture and save image: capture [littlefs|lfs|sd|both]", false, cmd_capture, "Usage: capture [littlefs|lfs|sd|both]"},
   {"images", "List saved images: images [littlefs|lfs|sd] [json]", false, cmd_images, "Usage: images [littlefs|lfs|sd] [json]"},
   {"imagedelete", "Delete image: imagedelete \"<path>\"", true, cmd_imagedelete, "Usage: imagedelete \"<path>\""},
-  {"imagesend", "Send image via ESP-NOW: imagesend <device> \"<path>\" (waits for the receiver's answer: Stored, Error or Unknown)", true, cmd_imagesend, "Usage: imagesend <device> \"<path>\"\n       Blocks until the receiver answers; a stored image is in the peer's /espnow/received/ inbox. An error names why it was not stored; Unknown means no answer came (check the inbox)."},
+  {"imagesend", "Send image via ESP-NOW: imagesend <device> \"<path>\" (bond partner only) or imagesend <device> <target-user> <target-pass> \"<path>\" (an account ON THE RECEIVER; any mesh device) (waits for the receiver's answer: Stored, Error or Unknown)", true, cmd_imagesend, "Usage: imagesend <device> \"<path>\"\n       imagesend <device> <target-user> <target-pass> \"<path>\"\n       Without a login only the bond partner takes the photo (up to 4 MB). With one, the receiver checks it (any account but a guest) and refuses a photo over 1 MB, or one that would take this device's inbox there over 1 MB, as too_large.\n       Blocks until the receiver answers; a stored image is in the peer's /espnow/received/ inbox. An error names why it was not stored; Unknown means no answer came (check the inbox)."},
 };
 
 extern const size_t imageCommandsCount = sizeof(imageCommands) / sizeof(imageCommands[0]);

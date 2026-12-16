@@ -3641,7 +3641,7 @@ const CommandEntry sttCommands[] = {
    "Usage: sttperf [show|clear|log on|off|stages [all|clear]]"},
   {"sttdetector", "Show available microphone-path and speech-detector (floors, percentile) tuning in effect.", false, cmd_sttdetector,
    "Usage: sttdetector  (onboard: sttautogain, pdmamplify, pdmhpf, sttspeechfloor, sttsilencefloor, sttnoisepercentile, sttdecisionpre, sttdecisionmod, sttdecisionhold; glasses: sttg2autogain, sttg2speechfloor, sttg2silencefloor, sttg2noisepercentile, sttg2decisionpre, sttg2decisionmod, sttg2decisionhold)"},
-  {"sttraw", "Save the raw microphone input of continuous STT sessions to /sd/STT Raw for bench replay.", true, cmd_sttraw,
+  {"sttraw", "Save the raw microphone input of continuous STT sessions to /sd/stt_raw for bench replay.", true, cmd_sttraw,
    "Usage: sttraw [status|on|off]  (on arms the next continuous session; not kept across reboot)"},
   {"sttvocab", "Speech vocabulary: names and terms with their display spelling (/sd/models/stt/user_vocab.tsv, else /STT Models/ on LittleFS).", false, cmd_sttvocab,
    "Usage: sttvocab [list] | add DISPLAY[|spoken] | remove <spoken> | reload  (edits need an administrator)"},

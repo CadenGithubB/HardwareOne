@@ -207,6 +207,11 @@ void systemEventPost(uint8_t kind, const char* subject, const char* detail,
     strncpy(ev.who, whoOverride, sizeof(ev.who) - 1);
     ev.who[sizeof(ev.who) - 1] = '\0';
   }
+  // Fields can come from outside (a failed login's user name, peer text):
+  // clean them once here so `events`, banners and notifications print one line.
+  logScrubInPlace(ev.subject, strlen(ev.subject));
+  logScrubInPlace(ev.detail, strlen(ev.detail));
+  logScrubInPlace(ev.who, strlen(ev.who));
 
   taskENTER_CRITICAL(&sEventMux);
   ev.seq = sEventNextSeq++;

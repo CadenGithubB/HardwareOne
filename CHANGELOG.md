@@ -8,7 +8,108 @@ Entries for 0.96.1 and earlier were backfilled from git history (this repo had
 no tags or releases before 0.96.2); they are terse, commit-grounded summaries,
 dated from each version's commit. Dates are YYYY-MM-DD.
 
-## [Unreleased]
+## [1.1.0] - 2026-12-15
+
+A security update. It closes the gaps a penetration test of 1.0.0 found: tighter account rights,
+safer automations, a restore code for importing a backup, HTTPS built in (off until you turn it on)
+and stricter TLS to outside servers. After updating: set both recovery passwords again
+(`otapin <wifi-password> <http-password>`), add the receiver's login to mesh file pushes that go to
+a device other than the bond partner, change a saved `mqtttlsmode 1` to `2` with a CA file, and use
+the current Migration Tool. Every device in a mesh needs this version for file pushes.
+
+**Added**
++ HTTPS is compiled into the board builds (not the Feather ESP32 V2, which has no room, and not the
+  deployments). It stays off until `httpsenabled 1`, then applies at the next web server start.
++ With HTTPS on, port 80 only redirects to `https://`, and HTTPS replies send
+  `Strict-Transport-Security` (one day).
++ The `https_start_failed` event, with a notice on serial and the OLED, when HTTPS cannot start.
++ An 8-digit restore code for Import from Backup, shown on serial and the OLED. The upload needs
+  it; 10 wrong codes close the upload until `newcode` on serial or choosing Import again.
++ `tools/build_board.sh <board> --encrypted` builds an ESP32-S3 or classic ESP32 image with flash
+  and NVS encryption (no secure boot). Its first boot burns eFuses for good.
++ A build without encryption prints a warning that stored credentials can be read from the flash.
++ Web pages send `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff` and
+  `Referrer-Policy: same-origin`; JSON replies send `nosniff`.
++ A limit of 64 automations. A 65th is refused, and so is a restore that holds more.
+
+**Changed**
++- Editing an automation: any admin could -> only its owner or a super admin can. Admins can still
+   enable, disable, run and delete any automation.
++- Automations could store a command with a password (`useradd`, `wifiadd`, `login`,
+   `espnowremote` and the like) -> such a step is refused when saved or restored.
++- An automation that runs automations looped without end -> it stops 4 levels deep.
++- Yearly dates that do not exist and intervals of 0 or under 1 s were stored -> they are refused.
++- The event cooldown covered the last 16 automations to fire -> it covers all of them.
++- After a wrong future clock was corrected, next runs stayed in the future -> they are pulled back.
++- `GET /api/cli/logs` (every account's commands and replies) was open to any user -> admin only.
++- `clear` from a non-admin wiped the shared CLI history -> it clears only that user's screen.
++- Per-user settings files and the pending account list (they hold password hashes) could be read
+   by any admin -> super admin only.
++- Key and certificate files in `/system/certs` could be read by any admin -> super admin only.
++- Users and guests could create files with key-like names (`.pem`, `.key`, `.crt`) -> only admins.
++- `/api/files/stats` skipped the admin-only path check -> it applies it.
++- A `#fragment` or a full `http://host/...` request line could slip past the admin and guest
+   checks -> the checks read the path the way the web server routes it.
++- `POST /login` and `POST /register/submit` accepted forms from other sites -> a foreign or `null`
+   Origin gets 403. Requests with no Origin (scripts, `curl`) work as before.
++- A password change kept other web sessions signed in -> it signs out every web session of the
+   account; sign in again with the new password.
++- `/api/cli/batch` and `/api/bond/cli/batch` took any number of commands and ran without a time
+   limit -> at most 256 commands, 60 s, and no `wait`.
++- With HTTPS on, a start that failed fell back to plain HTTP -> the web UI stays off, and
+   `certgen` + `openhttp` or `httpsenabled 0` + `openhttp` fix it. A missing certificate is made at
+   start; a certificate and key that do not match are refused.
++- `certgen` dated the certificate from any clock -> from the clock only when the RTC, the CM5 or
+   `timeset` set it, otherwise a fixed 2024-2034 window.
++- The LLM client, the phone pipe and MQTT offered older cipher suites and never checked
+   certificate dates -> only forward-secret AES-GCM suites, and dates are checked once the clock is
+   confirmed. A server that offers only CBC or static-RSA suites no longer connects.
++- `mqtttlsmode 2` without a CA quietly dropped the certificate check -> it refuses to connect.
+   A CA file over 64 KB, or with no certificate in it, is refused.
++- `mqtthost` took any text -> a host name or IP only (no scheme, port, `/` or `@`).
++- A topic from the broker could fire a new-sensor event on every new name -> at most 4 a minute.
++- The SNTP client took any reply -> only one from the server it asked, for its last request. An
+   NTP time reaches the RTC chip only when it agrees with the clock already running.
++- One recovery password for both the access point and its HTTP page -> two that must differ:
+   `otapin <wifi-password> <http-password>`, or `setpsk` and `setpin` in the updater (1.2.0). The
+   recovery network starts only when both are set.
++- `espnowsendfile` and `imagesend` to a device that is not the bond partner needed no login ->
+   they take the receiver's login: `espnowsendfile <device> <user> <pass> "<path>"`. Such pushes
+   are limited to one file at a time and 1 MB waiting per sender; the web Send File panel and the
+   OLED file browser ask for the login.
++- A relayed ESP-NOW frame longer than one radio frame overflowed a buffer -> it is refused.
++- ESP-NOW's hidden channel-parking access point was open -> it gets a random WPA2 key at start.
++- ESP-NOW capture to SD kept frames from any device without limit -> paired devices only, 64 MB
+   per boot.
++- `blesecret <new>` left app clients connected with the old passphrase -> it disconnects them.
++- The Wi-Fi driver kept a second, plaintext copy of the network password in NVS -> it does not.
++- A restore accepted any account list, certificate and automation owner -> it refuses account
+   names outside the username rule, a certificate this device did not seal, and automations owned
+   by `system`.
++- `factoryreset all` reported success without checking -> it checks that NVS reads back blank.
++- `setpin` on a running recovery network kept the old credential -> the updater restarts with it.
++- Names from requests, radios and other devices reached the console, logs and OLED as sent ->
+   control characters are replaced first. The command log keeps OK/FAIL for long commands.
++- Passwords stayed in freed memory -> command buffers, web form fields, the Wi-Fi config and the
+   HTTPS private key are zeroed after use.
++- `/api/user/settings` took any theme -> `light`, `dark` or `system`.
++- STT Raw captures were in a folder any user could read -> `/sd/stt_raw`, admins only.
++- Repairing a recording that a power cut interrupted held up the boot (97 s for a 36 s
+   recording) -> the boot is not held; the file is repaired in the background after the boot.
++- The first boot after a flash erase took about 160 s on a 24 MB storage partition -> about 27 s.
++- The Waveshare ESP32-P4 Touch LCD 5 default build did not compile -> it does; its profile turns
+   off the Raspberry Pi link, power and fan features the board cannot use.
+
+**Removed**
+- `mqtttlsmode 1` (TLS without checking the broker), which never connected. Use `2` with
+  `mqttcacertpath`, or `0`; `tls` now means `2`.
+- The gamepad pattern as a login for the web, MQTT, Bluetooth, serial and UART. It works only on
+  the OLED, and a password change or reset removes it.
+- The MAC address from `/api/ping`.
+- `espnowremote`, `espnowroomcmd`, `espnowtagcmd`, `espnowbrowse` and `espnowfetch` as automation
+  steps. They still work as commands.
+- The device key derived from the MAC alone. A board whose flash ID cannot be read uses a random
+  key kept in NVS.
 
 ## [1.0.0] - 2026-11-27
 

@@ -19,6 +19,7 @@
 #include "lwip/ip4_addr.h"
 #include "lwip/sockets.h" /* getpeername() for the per-peer auth throttle */
 #include "mbedtls/base64.h"
+#include "mbedtls/platform_util.h" /* mbedtls_platform_zeroize */
 #include "sdkconfig.h"
 
 #define AUTH_HEADER_MAX 192u
@@ -124,12 +125,14 @@ static auth_value_t authorization_value_valid(httpd_req_t *request)
     decoded[decoded_len] = '\0';
     written = snprintf(expected, sizeof(expected), "admin:%s", s_network.token);
     if (written < 0 || (size_t)written >= sizeof(expected)) {
-        memset(decoded, 0, sizeof(decoded));
+        mbedtls_platform_zeroize(decoded, sizeof(decoded));
         return AUTH_VALUE_WRONG;
     }
     bool valid = auth_constant_time_equals((const char *)decoded, expected);
-    memset(decoded, 0, sizeof(decoded));
-    memset(expected, 0, sizeof(expected));
+    /* Not memset: both hold the password and die here, so a plain store
+     * could be dropped as dead. */
+    mbedtls_platform_zeroize(decoded, sizeof(decoded));
+    mbedtls_platform_zeroize(expected, sizeof(expected));
     return valid ? AUTH_VALUE_OK : AUTH_VALUE_WRONG;
 }
 
@@ -524,16 +527,19 @@ esp_err_t recovery_network_start(
     uint8_t mac[6];
     char ssid[33];
     size_t pass_len;
+    size_t token_len;
     esp_err_t err;
     esp_err_t event_err;
     if (credentials == NULL || callbacks == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
+    /* Two different secrets: the PSK reaches everyone on the AP, so it must
+     * never also be the HTTP password. */
     pass_len = strlen(credentials->ap_password);
-    if (pass_len < 12 || pass_len > 63 ||
-        strlen(credentials->auth_token) != pass_len ||
-        !auth_constant_time_equals(credentials->ap_password,
-                              credentials->auth_token)) {
+    token_len = strlen(credentials->auth_token);
+    if (pass_len < 12 || pass_len > 63 || token_len < 12 || token_len > 63 ||
+        auth_constant_time_equals(credentials->ap_password,
+                                  credentials->auth_token)) {
         return ESP_ERR_INVALID_ARG;
     }
     if (s_network.start_complete) {

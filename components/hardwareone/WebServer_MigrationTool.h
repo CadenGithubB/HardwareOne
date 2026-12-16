@@ -41,6 +41,14 @@ void registerPingOptionsHandler(httpd_handle_t server);
 // Called during "Import from Backup" first-time setup instead of startHttpServer().
 void startRestoreOnlyHttpServer();
 
+// The 8-digit code /api/restore requires (X-HW1-Restore-Code); a new one each
+// time startRestoreOnlyHttpServer() runs. Shown to the owner by first-time setup.
+const char* migrationRestoreCode();
+// True once too many wrong codes closed the upload; a new code reopens it.
+bool migrationRestoreCodeLocked();
+// A new code (and a fresh failure count), without leaving Import.
+void migrationNewRestoreCode();
+
 // Stop the restore-only HTTP server after restore completes.
 void stopRestoreOnlyHttpServer();
 

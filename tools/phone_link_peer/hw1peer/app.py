@@ -112,6 +112,9 @@ _COMMAND_RULES: Final[tuple[tuple[tuple[str, ...], int, bool], ...]] = (
     (("espnowtagcmd",), 3, True),
     (("espnowbrowse",), 3, True),
     (("espnowfetch",), 3, True),
+    # <target> <user> <pass> "<path>"; the 2-argument <target> "<path>" form stays readable.
+    (("espnowsendfile",), 4, True),
+    (("imagesend",), 4, True),
     (("phone", "secret"), 3, True),
     (("code",), 2, True),                # this tool's `code`: anything after it is a secret
     (("blesecret",), 2, True),

@@ -618,7 +618,7 @@ inline uint8_t trimSlot(const char* path) {
 // The whitelist (FILES_IMPL_SPEC 3.4). Everything else is kind None and is
 // never offered: login logs, command-audit.log, system-events.log,
 // i2c_errors.log, QuickNotes (/stt/u<id>/notes/...), /g2, tracks, recordings,
-// /sd/STT Raw, /system state and keys, /espnow and /system/espnow.
+// /sd/stt_raw, /system state and keys, /espnow and /system/espnow.
 namespace detail {
 inline Classified classifyPathMatch(const char* path, bool sd) {
   Classified c = { Kind::None, Seal::Plain, sd, kNoSlot, nullptr };

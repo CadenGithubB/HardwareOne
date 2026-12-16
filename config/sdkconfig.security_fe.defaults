@@ -1,0 +1,32 @@
+# HardwareOne opt-in flash + NVS encryption overlay (ARTEX #35).
+#
+# Opt-in only. Layered after every board and policy file (before the watchdog
+# soak) when a build is configured with HW1_ENCRYPTED=ON; tools/build_board.sh
+# <board> --encrypted does that in its own build directory
+# (build-<board>-encrypted/ or build-config-<name>-encrypted/). Ordinary builds
+# never read this file. ESP32-S3 and classic ESP32 boards only; OTA layouts,
+# deployments, feathers3_fe and the P4 boards are refused (cmake/HW1Encrypted.cmake).
+#
+# THE FIRST BOOT OF THIS IMAGE ON A NEVER-ENCRYPTED CHIP BURNS EFUSES AND
+# ENCRYPTS THE FLASH IN PLACE, IRREVERSIBLY. JTAG is burned off on that boot.
+#
+# Same settings as boards/feathers3_fe.defaults: Development mode with a
+# device-generated key, so the board can still be reflashed over USB with
+# `encrypted-flash` / `encrypted-app-flash` (a plain `flash` after enablement
+# gives a no-boot that encrypted-flash recovers). That also lets someone
+# holding the board flash their own code; this stops a plain read-out of the
+# flash, not that. Secure boot stays off.
+CONFIG_SECURE_FLASH_ENC_ENABLED=y
+CONFIG_SECURE_FLASH_ENCRYPTION_MODE_DEVELOPMENT=y
+CONFIG_SECURE_BOOT=n
+# The S3 takes ESP-IDF's default XTS-AES-128 key (checked after configure); the
+# classic ESP32 has no key-size choice.
+
+# NVS keys in the encrypted nvs_key partition of the shared tables. Explicit:
+# the S3's other scheme, the HMAC peripheral, would burn an eFuse key block.
+CONFIG_NVS_ENCRYPTION=y
+CONFIG_NVS_SEC_KEY_PROTECT_USING_FLASH_ENC=y
+
+# The encrypting bootloader no longer fits below a 0x8000 table (about 33 KB
+# on the S3). The shared tables start nvs at 0xA000, so 0x9000 fits them all.
+CONFIG_PARTITION_TABLE_OFFSET=0x9000

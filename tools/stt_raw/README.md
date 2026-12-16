@@ -2,12 +2,12 @@
 
 `sttraw on` makes the next continuous `stt start` session save exactly what the speech
 segmenter receives. That is the raw HAL PCM, plus any pause silence the broker feeds, written
-to `/sd/STT Raw/raw_<id>.pcm` as s16le mono at 16 kHz. A `raw_<id>.json` sidecar records the
+to `/sd/stt_raw/raw_<id>.pcm` as s16le mono at 16 kHz. A `raw_<id>.json` sidecar records the
 sample counts and any gaps. One recording can then be replayed on a host through the production
 segmenter at any detector setting, so every A/B arm sees the same audio exactly.
 
-- **Admin only.** The command needs an administrator, and the audio is room audio stored
-  unencrypted on the card.
+- **Admin only.** The command needs an administrator, and only administrators can read or
+  delete the files: the audio is room audio stored unencrypted on the card.
 - **Not persistent.** Arming lasts until `sttraw off` or a reboot. `sttraw off` also stops an
   active recording.
 - **Continuous sessions only.** Bounded `stt record` sessions are not recorded.

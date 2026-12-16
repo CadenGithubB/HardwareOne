@@ -42,6 +42,10 @@
 #include "System_MQTTPayloadCore.h"  // state and discovery documents, HA entity table
 #include "System_SensorRegistry.h"   // kSensorSpecs: each sensor's state section
 #include <esp_heap_caps.h>          // PSRAM total for the state document
+#include <mbedtls/platform_util.h>  // mbedtls_platform_zeroize: the command envelope's JSON pool
+#include <mbedtls/x509_crt.h>       // the broker CA of TLS mode 2
+#include "System_TlsTrust.h"        // its date-aware verify and cipher suites
+#include <cstddef>                  // std::max_align_t
 
 #if ENABLE_ESPNOW
 #include "System_ESPNow.h"   // espnowPeerState: the peer states every surface shows
@@ -159,6 +163,16 @@ static ExternalSensor* sExternalSensors = nullptr;
 static int sExternalSensorCount = 0;
 static SemaphoreHandle_t sExternalSensorMutex = nullptr;
 
+// A new external row posts mqtt_ext_sensor_new, which automations can match.
+// Any client that can publish to a subscribed topic makes rows (no envelope
+// login), so the events are capped per window; rows are still stored.
+// Guarded by sExternalSensorMutex.
+static constexpr uint8_t kExtSensorNewEventsPerWindow = 4;
+static constexpr uint32_t kExtSensorNewEventWindowMs = 60000;
+static uint32_t sExtSensorEventWindowStart = 0;
+static uint8_t sExtSensorEventsInWindow = 0;
+static bool sExtSensorEventCapLogged = false;
+
 // Base topic of the running client: startMqtt copies the setting while no
 // esp-mqtt task exists and no publish is admitted, and the copy stays as it is
 // until the client is stopped. The esp-mqtt task and the publishers read this
@@ -224,6 +238,41 @@ static void releaseMqttStateJson() {
   sMqttStateJson = nullptr;
 }
 
+// The broker CA of TLS mode 2, in PSRAM. esp_tls reads it at every connect
+// and reconnect on the client's task, so startMqtt sets it before the client
+// starts and it is released only once the client is destroyed or never ran.
+// Without the bundle, cacert_buf verifies with the stock callback: with
+// certificate dates on, a dark boot would then refuse the broker as "not yet
+// valid" (ARTEX #53).
+#if CONFIG_MBEDTLS_HAVE_TIME_DATE && !CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+#error "MQTT TLS needs CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y while CONFIG_MBEDTLS_HAVE_TIME_DATE=y (its date-aware verify goes through the bundle hook)"
+#endif
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+static mbedtls_x509_crt* sMqttCaChain = nullptr;
+// esp_tls takes crt_bundle_attach over cacert_buf, and it is the one hook that
+// sees the mbedTLS config: the CA file goes through it so the certificate
+// dates are judged by the confirmed clock, not by raw time(). Hostname checks
+// and NOT_TRUSTED stay as mbedTLS sets them.
+static esp_err_t mqttAttachTrust(void* conf) {
+  // esp_tls ignores the result; with no CA chain set the handshake fails closed.
+  if (!sMqttCaChain) return ESP_FAIL;
+  TlsTrust::usePinned(static_cast<mbedtls_ssl_config*>(conf), sMqttCaChain);
+  return ESP_OK;
+}
+#else
+static char* sMqttCaText = nullptr;  // cacert_buf: esp_tls parses it per connect
+#endif
+static void releaseMqttCa() {
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+  if (sMqttCaChain) mbedtls_x509_crt_free(sMqttCaChain);
+  ps_free(sMqttCaChain);
+  sMqttCaChain = nullptr;
+#else
+  ps_free(sMqttCaText);
+  sMqttCaText = nullptr;
+#endif
+}
+
 static void releaseExternalSensorStorage() {
   if (!sExternalSensorMutex) return;
 
@@ -263,6 +312,23 @@ static bool copyExternalField(const char* in, size_t inLen, char (&out)[N]) {
   if (take > 0) memcpy(staged, in, take);
   staged[take] = '\0';
   return mqttpayload::copyUtf8(staged, out, N) < inLen;
+}
+
+// Whether a new external row may post mqtt_ext_sensor_new: its topic (the
+// event subject) holds no control bytes, and the window still has room.
+// Caller holds sExternalSensorMutex.
+static bool externalSensorEventAllowed(const char* topic, uint32_t now) {
+  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(topic); *p; ++p) {
+    if (*p < 0x20 || *p == 0x7F) return false;
+  }
+  if (sExtSensorEventsInWindow == 0 || now - sExtSensorEventWindowStart >= kExtSensorNewEventWindowMs) {
+    sExtSensorEventWindowStart = now;
+    sExtSensorEventsInWindow = 0;
+    sExtSensorEventCapLogged = false;
+  }
+  if (sExtSensorEventsInWindow >= kExtSensorNewEventsPerWindow) return false;
+  sExtSensorEventsInWindow++;
+  return true;
 }
 
 // `dataLen` is what this event carries and `totalLen` the whole message; a
@@ -310,7 +376,7 @@ static void updateExternalSensor(const char* topic, int topicLen, const char* da
         e.info.valueCut = row.info.valueCut;
         e.info.lastUpdate = now;
         xSemaphoreGive(sExternalSensorMutex);
-        DEBUG_MQTT_PUBSUBF("Updated sensor: %s", row.info.topic);
+        DEBUG_MQTT_PUBSUBF("Updated sensor: %s", LogSafeText(row.info.topic).c_str());
         return;
       }
       if (now - e.info.lastUpdate > now - sExternalSensors[oldest].info.lastUpdate) oldest = i;
@@ -318,9 +384,20 @@ static void updateExternalSensor(const char* topic, int topicLen, const char* da
 
     if (sExternalSensorCount < kMaxExternalSensors) {
       sExternalSensors[sExternalSensorCount++] = row;
+      const bool announce = externalSensorEventAllowed(row.info.topic, (uint32_t)now);
+      // One line per window when the cap holds events back.
+      const bool logCap = !announce && !sExtSensorEventCapLogged;
+      if (logCap) sExtSensorEventCapLogged = true;
       xSemaphoreGive(sExternalSensorMutex);
-      INFO_MQTT_PUBSUBF("New external sensor: %s", row.info.topic);
-      systemEventPost(SYSEVT_MQTT_EXT_SENSOR_NEW, row.info.topic);
+      INFO_MQTT_PUBSUBF("New external sensor: %s", LogSafeText(row.info.topic).c_str());
+      if (announce) {
+        systemEventPost(SYSEVT_MQTT_EXT_SENSOR_NEW, row.info.topic);
+      } else if (logCap) {
+        WARN_MQTTF("New external sensors not announced to automations (a control character in the "
+                   "topic, or more than %u in %lu s)",
+                   (unsigned)kExtSensorNewEventsPerWindow,
+                   (unsigned long)(kExtSensorNewEventWindowMs / 1000));
+      }
       return;
     }
     // Full: the row updated longest ago makes room. No event here, or a
@@ -329,7 +406,7 @@ static void updateExternalSensor(const char* topic, int topicLen, const char* da
     sExternalSensors[oldest] = row;
     xSemaphoreGive(sExternalSensorMutex);
     DEBUG_MQTT_PUBSUBF("External sensor table full; replaced the oldest row with %s",
-                       row.info.topic);
+                       LogSafeText(row.info.topic).c_str());
   }
 }
 
@@ -406,7 +483,7 @@ static const SettingEntry kMqttSettingEntries[] = {
   { "mqttAutoStart", SETTING_BOOL, &gSettings.mqttAutoStart, false, 0, nullptr, 0, 1, "Auto-start at boot", nullptr, false, "broker", "mqttautostart" },
   { "mqttHost", SETTING_STRING, &gSettings.mqttHost, 0, 0, "", 0, 0, "Broker Host", nullptr, false, "broker", "mqtthost" },
   { "mqttPort", SETTING_INT, &gSettings.mqttPort, 1883, 0, nullptr, 1, 65535, "Broker Port", nullptr, false, "broker", "mqttport" },
-  { "mqttTLSMode", SETTING_INT, &gSettings.mqttTlsMode, 0, 0, nullptr, 0, 2, "TLS Mode (0=None, 1=TLS, 2=TLS+Verify)", "0:None,1:TLS,2:TLS+Verify", false, "broker", "mqtttlsmode" },
+  { "mqttTLSMode", SETTING_INT, &gSettings.mqttTlsMode, 0, 0, nullptr, 0, 2, "TLS Mode (0=None, 2=TLS+Verify)", "0:None,2:TLS+Verify", false, "broker", "mqtttlsmode" },
   { "mqttCACertPath", SETTING_STRING, &gSettings.mqttCaCertPath, 0, 0, "/system/certs/mqtt_ca.crt", 0, 0, "CA certificate path", nullptr, false, "broker", "mqttcacertpath" },
   { "mqttSubscribeExternal", SETTING_BOOL, &gSettings.mqttSubscribeExternal, false, 0, nullptr, 0, 1, "Subscribe to external topics", nullptr, false, "topics", "mqttsubscribeexternal" },
   { "mqttSubscribeTopics", SETTING_STRING, &gSettings.mqttSubscribeTopics, 0, 0, "", 0, 0, "Topics (comma-separated)", nullptr, false, "topics", "mqttsubscribetopics" },
@@ -825,6 +902,37 @@ static bool appendRoutedArg(String& line, const char* text) {
 // log says so once per connection. esp-mqtt task only.
 static bool sMqttRetainedCommandLogged = false;
 
+// JSON allocator for the command envelope: PSRAM, and every block it hands
+// back is zeroed before it is freed, so the parsed password (and the command)
+// do not stay behind in freed PSRAM. No ps_realloc: it can move a block and
+// free the old one unwiped.
+class MqttWipingJsonAllocator : public ArduinoJson::Allocator {
+  struct alignas(std::max_align_t) Header { size_t size; };
+ public:
+  void* allocate(size_t size) override {
+    auto* p = static_cast<Header*>(ps_alloc(sizeof(Header) + size, AllocPref::PreferPsram, "mqtt.cmd.json"));
+    if (!p) return nullptr;
+    p->size = size;
+    return p + 1;
+  }
+  void deallocate(void* ptr) override {
+    if (!ptr) return;
+    auto* p = static_cast<Header*>(ptr) - 1;
+    mbedtls_platform_zeroize(ptr, p->size);
+    ps_free(p);
+  }
+  void* reallocate(void* ptr, size_t size) override {
+    if (!ptr) return allocate(size);
+    void* next = allocate(size);
+    if (!next) return nullptr;
+    const size_t old = (static_cast<Header*>(ptr) - 1)->size;
+    memcpy(next, ptr, old < size ? old : size);
+    deallocate(ptr);
+    return next;
+  }
+};
+static MqttWipingJsonAllocator sMqttCommandJsonAllocator;
+
 // Handle incoming MQTT command
 // Expected JSON format: {"user":"username","pass":"password","cmd":"command"},
 // optionally with "id" (text of at most 32 bytes or a whole number), which the
@@ -880,24 +988,25 @@ static void handleMqttCommand(const esp_mqtt_event_t* event) {
     return;
   }
   
-  // Extract payload string
-  String payload;
-  payload.reserve(dataLen + 1);
-  for (int i = 0; i < dataLen; i++) {
-    payload += data[i];
-  }
-  payload.trim();
+  // Parsed straight from the client buffer, trimmed by bounds: a String copy
+  // of the envelope (password included) would be freed unwiped.
+  int payloadStart = 0;
+  int payloadEnd = dataLen;
+  while (payloadStart < payloadEnd && isspace(static_cast<unsigned char>(data[payloadStart]))) payloadStart++;
+  while (payloadEnd > payloadStart && isspace(static_cast<unsigned char>(data[payloadEnd - 1]))) payloadEnd--;
   
-  if (payload.length() == 0) return;
+  if (payloadEnd == payloadStart) return;
   
   // The JSON envelope carries both the MQTT password and the raw command.
   // Never put it in diagnostics, even when command tracing is enabled.
   DEBUG_MQTT_COMMANDSF("Command payload received: %d bytes",
-                       (int)payload.length());
+                       payloadEnd - payloadStart);
   
-  // Parse JSON payload
-  PSRAM_JSON_DOC(doc);
-  DeserializationError err = deserializeJson(doc, payload);
+  // Parse JSON payload. The read-only input makes ArduinoJson copy every
+  // string into the pool, which the wiping allocator clears when `doc` goes.
+  JsonDocument doc(&sMqttCommandJsonAllocator);
+  DeserializationError err = deserializeJson(doc, data + payloadStart,
+                                             (size_t)(payloadEnd - payloadStart));
   if (err) {
     WARN_MQTTF("Command JSON parse error: %s", err.c_str());
     publishMqttCommandError(responseTopic, MqttRequestId(), "Invalid JSON format");
@@ -953,7 +1062,12 @@ static void handleMqttCommand(const esp_mqtt_event_t* event) {
                logSafeField(safeCommand, 160).c_str(),
                strlen(target) > 0 ? " target=" : "", LogSafeText(target).c_str());
 
-  if (!isValidUser(String(username), String(password))) {
+  // Named copies so the password copy is wiped, not just freed.
+  String authUser(username);
+  String authPass(password);
+  const bool authOk = isValidUser(authUser, authPass);
+  secureClearString(authPass);
+  if (!authOk) {
     WARN_MQTTF("Authentication FAILED for user '%s'", LogSafeText(username).c_str());
     credentialAttemptRecord(SOURCE_MQTT, mqttPeer.c_str(), username, false);
     recordLoginAttempt(SOURCE_MQTT, String(username), mqttPeer, false,
@@ -974,6 +1088,13 @@ static void handleMqttCommand(const esp_mqtt_event_t* event) {
     String targetStr = target;
     String routedLine;
     const char* routedKind = nullptr;
+    // The line carries the password: sized once so no growth leaves an
+    // unwiped copy behind, and wiped below once submitted.
+    if (!routedLine.reserve(32 + targetStr.length() + strlen(username) + strlen(password) +
+                            strlen(command))) {
+      publishMqttCommandError(responseTopic, requestId, "Out of memory");
+      return;
+    }
 
     // Route based on target prefix: "room:<name>", "tag:<name>", "device:<name_or_mac>"
     if (targetStr.startsWith("room:")) {
@@ -1002,6 +1123,7 @@ static void handleMqttCommand(const esp_mqtt_event_t* event) {
     if (!appendRoutedArg(routedLine, targetName.c_str()) ||
         !appendRoutedArg(routedLine, username) ||
         !appendRoutedArg(routedLine, password)) {
+      secureClearString(routedLine);
       publishMqttCommandError(responseTopic, requestId,
                               "The target, user or password cannot be routed: it has a double quote "
                               "together with a space, or starts with a double quote.");
@@ -1010,6 +1132,7 @@ static void handleMqttCommand(const esp_mqtt_event_t* event) {
     routedLine += " "; routedLine += command;
     submitMqttCommand(std::move(commandUse), routedLine, username, mqttPeer,
                       responseTopic, safeCommand, routedKind, requestId);
+    secureClearString(routedLine);
     return;
   }
 #endif
@@ -1020,8 +1143,10 @@ static void handleMqttCommand(const esp_mqtt_event_t* event) {
   // shared state / static response buffers) and runs them on cmd_exec's 8 KB
   // stack. The response is published from the completion.
   systemEventPost(SYSEVT_REMOTE_CMD_RX, username, safeCommand.c_str());
-  submitMqttCommand(std::move(commandUse), String(command), username, mqttPeer,
+  String commandLine(command);  // a command can carry a password too: wiped after the copy
+  submitMqttCommand(std::move(commandUse), commandLine, username, mqttPeer,
                     responseTopic, safeCommand, nullptr, requestId);
+  secureClearString(commandLine);
 }
 
 // Forward declarations for mesh peer discovery (defined below)
@@ -1403,8 +1528,14 @@ static void mqtt_event_handler(void* handler_args, esp_event_base_t base, int32_
       // Topic and size only (G-77): the command topic's payload is the
       // {user,pass,cmd} envelope, and a wildcard subscription can deliver
       // it here too, so no inbound payload text reaches a log sink.
-      DEBUG_MQTT_PUBSUBF("Received: topic=%.*s data=%d bytes",
-                    event->topic_len, event->topic, event->data_len);
+      // The topic is broker-supplied (wildcards), so it is made log-safe;
+      // the copy is only made while pub/sub debug is on.
+      if (isDebugFlagSet(DEBUG_MQTT | DEBUG_MQTT_PUBSUB)) {
+        String topic;
+        topic.concat(event->topic, event->topic_len);
+        DEBUG_MQTT_PUBSUBF("Received: topic=%s data=%d bytes", LogSafeText(topic).c_str(),
+                           event->data_len);
+      }
       break;
       
     default:
@@ -1445,7 +1576,33 @@ bool startMqtt() {
     systemEventPost(SYSEVT_MQTT_START_FAILED, "host not configured");
     return false;
   }
-  
+  // Checked again here: the wizard and a restored settings file write the
+  // fields without the mqtthost/mqttport commands.
+  if (const char* problem = mqttHostProblem(gSettings.mqttHost.c_str())) {
+    setLastError("MQTT host is not a host name or IP address (see log)");
+    ERROR_MQTTF("%s", problem);
+    systemEventPost(SYSEVT_MQTT_START_FAILED, "invalid host");
+    return false;
+  }
+  if (gSettings.mqttPort < 1 || gSettings.mqttPort > 65535) {
+    setLastError("MQTT port must be 1-65535");
+    ERROR_MQTTF("MQTT port %d is not 1-65535", gSettings.mqttPort);
+    systemEventPost(SYSEVT_MQTT_START_FAILED, "invalid port");
+    return false;
+  }
+  // Only 0 (none) and 2 (TLS + verify) exist. Any other stored value is
+  // refused, never read as one of them.
+  if (gSettings.mqttTlsMode != 0 && gSettings.mqttTlsMode != 2) {
+    char why[128];
+    snprintf(why, sizeof(why),
+             "TLS mode %d is not supported: set mqtttlsmode 0 or 2 (TLS + verify)",
+             gSettings.mqttTlsMode);
+    setLastError(why);
+    ERROR_MQTTF("%s", why);
+    systemEventPost(SYSEVT_MQTT_START_FAILED, "unsupported TLS mode");
+    return false;
+  }
+
   // Generate base topic if empty
   if (gSettings.mqttBaseTopic.length() == 0) {
     uint8_t mac[6];
@@ -1457,13 +1614,19 @@ bool startMqtt() {
   }
   
   // Configure MQTT client - strings must persist until esp_mqtt_client_init() completes
+  // Built as a String: a 253-character host would be cut short in the old
+  // 128-byte buffer, and a cut URI names another broker.
+  const bool useTls = (gSettings.mqttTlsMode == 2);
   String brokerUri;
-  bool useTls = (gSettings.mqttTlsMode > 0);
-  {
-    char uriBuf[128];
-    snprintf(uriBuf, sizeof(uriBuf), "%s://%s:%d", useTls ? "mqtts" : "mqtt", gSettings.mqttHost.c_str(), gSettings.mqttPort);
-    brokerUri = uriBuf;
+  if (!brokerUri.reserve(sizeof("mqtts://:65535") + gSettings.mqttHost.length())) {
+    setLastError("Out of memory for the broker URI");
+    systemEventPost(SYSEVT_MQTT_START_FAILED, "out of memory");
+    return false;
   }
+  brokerUri = useTls ? "mqtts://" : "mqtt://";
+  brokerUri += gSettings.mqttHost;
+  brokerUri += ':';
+  brokerUri += gSettings.mqttPort;
   sMqttRunBaseTopic = gSettings.mqttBaseTopic;
   String availTopic = sMqttRunBaseTopic + "/availability";
   
@@ -1475,17 +1638,58 @@ bool startMqtt() {
   mqtt_cfg.buffer.size = CMD_RESULT_MAX;
   mqtt_cfg.buffer.out_size = CMD_RESULT_MAX;
   
-  // TLS configuration based on mqttTlsMode: 0=None, 1=TLS (no verify), 2=TLS+Verify
-  static String caCertData;  // Must persist for MQTT client lifetime
+  // TLS by mqttTlsMode: 0 = none, 2 = TLS with the broker certificate checked
+  // against the CA file (other values were refused above). Without a usable
+  // CA the client does not connect: it never falls back to an unchecked
+  // or plaintext connection.
+  releaseMqttCa();  // no client runs here: nothing reads the previous one
   if (gSettings.mqttTlsMode == 2) {
     // TLS + Certificate Verification
     if (gSettings.mqttCaCertPath.length() > 0) {
       FsLockGuard fsGuard("mqtt.cert.load");
       File certFile = VFS::openGuarded(gSettings.mqttCaCertPath, "r", VFS::systemAuth(VFS::Scopes::CERTS, "mqtt.cert.load"));
       if (certFile) {
-        caCertData = certFile.readString();
+        // PEM text plus the NUL the parser needs; a CA file is a few KB.
+        constexpr size_t kMqttCaMaxBytes = 64 * 1024;
+        const size_t size = certFile.size();
+        char* text = (size > 0 && size <= kMqttCaMaxBytes)
+                         ? (char*)ps_alloc(size + 1, AllocPref::PreferPsram, "mqtt.ca.pem")
+                         : nullptr;
+        const size_t got = text ? certFile.read((uint8_t*)text, size) : 0;
         certFile.close();
-        mqtt_cfg.broker.verification.certificate = caCertData.c_str();
+        if (!text || got != size) {
+          ps_free(text);
+          const String certError = "CA cert file is empty, too large or unreadable: " + gSettings.mqttCaCertPath;
+          setLastError(certError.c_str());
+          ERROR_MQTTF("%s; not connecting without certificate verification", certError.c_str());
+          systemEventPost(SYSEVT_MQTT_START_FAILED, "CA cert file empty");
+          return false;
+        }
+        text[size] = '\0';
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+        // Parsed once; mqttAttachTrust hands the chain to every handshake.
+        auto* chain = (mbedtls_x509_crt*)ps_alloc(sizeof(mbedtls_x509_crt), AllocPref::PreferPsram,
+                                                  "mqtt.ca.chain");
+        if (chain) mbedtls_x509_crt_init(chain);
+        const int parsed = chain ? mbedtls_x509_crt_parse(chain, (const unsigned char*)text, size + 1)
+                                 : MBEDTLS_ERR_X509_ALLOC_FAILED;
+        ps_free(text);
+        sMqttCaChain = chain;
+        if (parsed < 0) {
+          releaseMqttCa();
+          const bool oom = (parsed == MBEDTLS_ERR_X509_ALLOC_FAILED);
+          const String certError = oom ? String("Out of memory loading the MQTT CA certificate")
+                                       : "CA cert file holds no usable certificate: " + gSettings.mqttCaCertPath;
+          setLastError(certError.c_str());
+          ERROR_MQTTF("%s (mbedTLS -0x%04x)", certError.c_str(), (unsigned)-parsed);
+          systemEventPost(SYSEVT_MQTT_START_FAILED, oom ? "out of memory" : "CA cert parse failed");
+          return false;
+        }
+        mqtt_cfg.broker.verification.crt_bundle_attach = mqttAttachTrust;
+#else
+        sMqttCaText = text;
+        mqtt_cfg.broker.verification.certificate = sMqttCaText;
+#endif
         mqtt_cfg.broker.verification.skip_cert_common_name_check = false;
         INFO_MQTT_CONNECTIONF("TLS + Verify: using %s", gSettings.mqttCaCertPath.c_str());
       } else {
@@ -1496,16 +1700,12 @@ bool startMqtt() {
         return false;
       }
     } else {
-      setLastError("TLS+Verify requires CA cert path");
-      ERROR_MQTTF("TLS+Verify requires CA cert path");
+      setLastError("TLS mode 2 needs a CA cert path (mqttcacertpath)");
+      ERROR_MQTTF("TLS mode 2 has no CA cert path (mqttcacertpath); not connecting without "
+                  "certificate verification");
       systemEventPost(SYSEVT_MQTT_START_FAILED, "TLS+verify needs CA path");
       return false;
     }
-  } else if (gSettings.mqttTlsMode == 1) {
-    // TLS without certificate verification (encrypted but trusts any server)
-    mqtt_cfg.broker.verification.skip_cert_common_name_check = true;
-    mqtt_cfg.broker.verification.certificate = nullptr;
-    INFO_MQTT_CONNECTIONF("TLS enabled (no cert verification)");
   }
   // Mode 0 = no TLS, no special config needed
   
@@ -1525,6 +1725,7 @@ bool startMqtt() {
   if (!initExternalSensorStorage()) {
     setLastError("Failed to allocate external sensor storage");
     systemEventPost(SYSEVT_MQTT_START_FAILED, "external sensor storage OOM");
+    releaseMqttCa();
     return false;
   }
   
@@ -1534,6 +1735,7 @@ bool startMqtt() {
     ERROR_MQTTF("Client init failed");
     systemEventPost(SYSEVT_MQTT_START_FAILED, "client init failed");
     releaseExternalSensorStorage();
+    releaseMqttCa();
     return false;
   }
   
@@ -1546,6 +1748,7 @@ bool startMqtt() {
     esp_mqtt_client_destroy(sMqttClient);
     sMqttClient = nullptr;
     releaseExternalSensorStorage();
+    releaseMqttCa();
     return false;
   }
 
@@ -1558,6 +1761,7 @@ bool startMqtt() {
     esp_mqtt_client_destroy(sMqttClient);
     sMqttClient = nullptr;
     releaseExternalSensorStorage();
+    releaseMqttCa();
     return false;
   }
 
@@ -1569,8 +1773,7 @@ bool startMqtt() {
   }
   setLastError("");
   broadcastOutput("[MQTT] Client started");
-  INFO_MQTT_CONNECTIONF("Connecting to %s://%s:%d", (gSettings.mqttTlsMode > 0) ? "mqtts" : "mqtt", 
-               gSettings.mqttHost.c_str(), gSettings.mqttPort);
+  INFO_MQTT_CONNECTIONF("Connecting to %s", brokerUri.c_str());
   
   return true;
 }
@@ -1589,6 +1792,7 @@ static bool stopMqttNow() {
     failuresBeforeConnect = 0;
     releaseExternalSensorStorage();
     releaseMqttStateJson();
+    releaseMqttCa();
     return true;
   }
   
@@ -1638,6 +1842,7 @@ static bool stopMqttNow() {
   failuresBeforeConnect = 0;
   releaseExternalSensorStorage();
   releaseMqttStateJson();
+  releaseMqttCa();  // after destroy: the client's task no longer connects
   broadcastOutput("[MQTT] Client stopped");
   return true;
 }
@@ -1965,6 +2170,11 @@ const char* cmd_mqtthost(const String& argsInput) {
              gSettings.mqttHost.length() > 0 ? gSettings.mqttHost.c_str() : "(not set)");
     return getDebugBuffer();
   }
+  if (const char* problem = mqttHostProblem(arg.c_str())) {
+    if (!ensureDebugBuffer()) return "Error: invalid MQTT host";
+    snprintf(getDebugBuffer(), 1024, "Error: %s", problem);
+    return getDebugBuffer();
+  }
   setSetting(gSettings.mqttHost, arg);
   if (!ensureDebugBuffer()) return "MQTT host updated";
   snprintf(getDebugBuffer(), 1024, "MQTT host set to: %s", arg.c_str());
@@ -2002,26 +2212,31 @@ const char* cmd_mqtttlsmode(const String& argsInput) {
   if (arg.length() == 0) {
     if (!ensureDebugBuffer()) return kCommandReplyOutOfMemory;
     const char* modeStr = "None (unencrypted)";
-    if (gSettings.mqttTlsMode == 1) modeStr = "TLS (encrypted, no verification)";
-    else if (gSettings.mqttTlsMode == 2) modeStr = "TLS + Verify (encrypted + cert verification)";
+    if (gSettings.mqttTlsMode == 2) modeStr = "TLS + Verify (encrypted + cert verification)";
+    else if (gSettings.mqttTlsMode != 0) modeStr = "unsupported - MQTT will not connect; set 0 or 2";
     snprintf(getDebugBuffer(), 1024, "MQTT TLS Mode: %d - %s\nCA cert path: %s",
              gSettings.mqttTlsMode, modeStr,
              gSettings.mqttCaCertPath.length() > 0 ? gSettings.mqttCaCertPath.c_str() : "(not set)");
     return getDebugBuffer();
   }
-  
-  // Parse mode argument
+
+  // Parse mode argument. There is no mode 1 (TLS without a certificate
+  // check): esp-tls refuses unverified TLS in these builds, so it never
+  // connected. "tls" therefore means the verified mode.
   int newMode = -1;
   if (arg == "0" || arg.equalsIgnoreCase("none") || arg.equalsIgnoreCase("off")) {
     newMode = 0;
-  } else if (arg == "1" || arg.equalsIgnoreCase("tls")) {
-    newMode = 1;
-  } else if (arg == "2" || arg.equalsIgnoreCase("verify") || arg.equalsIgnoreCase("tls+verify")) {
+  } else if (arg == "2" || arg.equalsIgnoreCase("tls") || arg.equalsIgnoreCase("verify") ||
+             arg.equalsIgnoreCase("tls+verify")) {
     newMode = 2;
   }
-  
-  if (newMode < 0 || newMode > 2) {
-    return "Error: invalid arguments — Usage: mqtttlsmode [0|1|2|none|tls|verify]\n  0/none = No TLS\n  1/tls = TLS (no verification)\n  2/verify = TLS + Certificate Verification";
+
+  if (arg == "1") {
+    return "Error: TLS mode 1 (TLS without a certificate check) is not supported. Use 2/verify "
+           "with the broker's CA in mqttcacertpath, or 0/none.";
+  }
+  if (newMode < 0) {
+    return "Error: invalid arguments — Usage: mqtttlsmode [0|2|none|tls|verify]\n  0/none = No TLS\n  2/tls/verify = TLS + Certificate Verification (needs mqttcacertpath)";
   }
   
   int oldMode = gSettings.mqttTlsMode;
@@ -2042,11 +2257,12 @@ const char* cmd_mqtttlsmode(const String& argsInput) {
   }
   
   if (!ensureDebugBuffer()) return "Mode updated";
-  const char* modeStr = "None";
-  if (newMode == 1) modeStr = "TLS (no verification)";
-  else if (newMode == 2) modeStr = "TLS + Verify";
-  snprintf(getDebugBuffer(), 1024, "MQTT TLS Mode set to %d: %s (port: %d) - restart MQTT to apply",
-           newMode, modeStr, gSettings.mqttPort);
+  const char* modeStr = newMode == 2 ? "TLS + Verify" : "None";
+  snprintf(getDebugBuffer(), 1024, "MQTT TLS Mode set to %d: %s (port: %d) - restart MQTT to apply%s",
+           newMode, modeStr, gSettings.mqttPort,
+           newMode == 2 && gSettings.mqttCaCertPath.length() == 0
+               ? "\nNo CA cert path is set: MQTT will not connect until mqttcacertpath names the broker's CA."
+               : "");
   return getDebugBuffer();
 }
 
@@ -2063,8 +2279,11 @@ const char* cmd_mqttcacertpath(const String& argsInput) {
   }
   if (arg == "clear" || arg == "none") {
     setSetting(gSettings.mqttCaCertPath, String(""));
+    // Mode 2 stays: without a CA the client refuses to connect rather than
+    // drop the certificate check.
     if (gSettings.mqttTlsMode == 2) {
-      setSetting(gSettings.mqttTlsMode, 1);  // Downgrade to TLS without verify
+      return "MQTT CA cert path cleared. TLS mode 2 stays on, so MQTT will not connect until a "
+             "CA path is set (or mqtttlsmode 0 turns TLS off).";
     }
     return "MQTT CA cert path cleared";
   }
@@ -2329,9 +2548,9 @@ const CommandEntry mqttCommands[] = {
   { "closemqtt", "Stop MQTT client", true, cmd_closemqtt },
   { "mqttstatus", "Show MQTT status (add 'json' for JSON output)", false, cmd_mqttstatus },
   { "mqttautostart", "MQTT auto-start [0|1]", true, cmd_mqttautostart, "Usage: mqttautostart [0|1]" },
-  { "mqtthost", "MQTT broker host [hostname]", true, cmd_mqtthost, "Usage: mqtthost [hostname]" },
+  { "mqtthost", "MQTT broker host [hostname|ip]", true, cmd_mqtthost, "Usage: mqtthost [hostname|ip]" },
   { "mqttport", "MQTT broker port [port]", true, cmd_mqttport, "Usage: mqttport [port]" },
-  { "mqtttlsmode", "TLS mode [0|1|2]", true, cmd_mqtttlsmode, "Usage: mqtttlsmode [0|1|2|none|tls|verify]" },
+  { "mqtttlsmode", "TLS mode [0|2]", true, cmd_mqtttlsmode, "Usage: mqtttlsmode [0|2|none|tls|verify]" },
   { "mqttcacertpath", "CA cert path [path|clear]", true, cmd_mqttcacertpath, "Usage: mqttcacertpath [path|clear]" },
   { "mqttsubscribeexternal", "External subscriptions [0|1]", true, cmd_mqttsubscribe, "Usage: mqttsubscribeexternal [0|1]" },
   { "mqttsubscribetopics", "Subscribe topics [topics]", true, cmd_mqtttopics, "Usage: mqttsubscribetopics [topic1,topic2,...]" },

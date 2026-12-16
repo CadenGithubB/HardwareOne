@@ -182,7 +182,7 @@ try{ commandHistory = JSON.parse(localStorage.getItem('cliHistory') || '[]'); }c
 historyIndex = -1; currentCommand = '';
 try{ inHelp = JSON.parse(localStorage.getItem('cliInHelp') || 'false'); }catch(_){ inHelp=false; }
 try{ outputBackup = localStorage.getItem('cliOutputHistoryBackup') || ''; }catch(_){ outputBackup=''; }
-var cliResponseGeneration=0; var cliLogRequestGeneration=0; var cliCommandPending=false; var cliLogRequestPending=false;
+var cliResponseGeneration=0; var cliLogRequestGeneration=0; var cliCommandPending=false; var cliLogRequestPending=false; var cliLogsRefused=false;
 // Change counter (X-HW1-Log-Seq) of the mirror text on screen. Polls send it as
 // ?since= and an unchanged mirror answers 204 with no body. '' whenever the
 // screen holds anything else (a command reply, help, bonded output).
@@ -222,13 +222,17 @@ function __applyCliLogReply(reply,responseGeneration,logGeneration){
   if(cliOutput){ cliOutput.textContent=cleanText||''; try{ localStorage.setItem('cliOutputHistory',cliOutput.textContent); }catch(_){} try{ if(!scrolledOnce){ cliOutput.scrollTop=cliOutput.scrollHeight; scrolledOnce=true; } }catch(_){} }
 }
 function __requestCliLogs(){
-  if(cliBondMode || cliCommandPending || cliLogRequestPending){ return; }
+  if(cliBondMode || cliCommandPending || cliLogRequestPending || cliLogsRefused){ return; }
   var responseGeneration=cliResponseGeneration;
   var logGeneration=++cliLogRequestGeneration;
   cliLogRequestPending=true;
+  // The shared mirror is admin-only: 401 (signed out) stops the poller, and
+  // 403 admin_required (not an admin) stops it for the page's life; the
+  // terminal then keeps the replies /api/cli gave. A 403 body never reaches
+  // the terminal.
   var logUrl='/api/cli/logs'+((cliLogSeq && !inHelp)?('?since='+encodeURIComponent(cliLogSeq)):'');
   try{ fetch(logUrl, { credentials:'same-origin', cache:'no-store' })
-  .then(function(r){ if(r.status===401){ cliStopLogPoller(); return null; } var helpState=__helpStateFromResponse(r); if(r.status===204){ return {unchanged:true,helpState:helpState}; } var seq=''; try{ seq=(r.headers&&r.headers.get('X-HW1-Log-Seq'))||''; }catch(_){ seq=''; } return r.text().then(function(text){ return {text:text,helpState:helpState,seq:seq}; }); })
+  .then(function(r){ if(r.status===401){ cliStopLogPoller(); return null; } if(r.status===403){ return r.text().then(function(body){ if(String(body||'').indexOf('"admin_required"')>=0){ cliLogsRefused=true; cliStopLogPoller(); } return null; }); } var helpState=__helpStateFromResponse(r); if(r.status===204){ return {unchanged:true,helpState:helpState}; } var seq=''; try{ seq=(r.headers&&r.headers.get('X-HW1-Log-Seq'))||''; }catch(_){ seq=''; } return r.text().then(function(text){ return {text:text,helpState:helpState,seq:seq}; }); })
   .then(function(reply){ cliLogRequestPending=false; __applyCliLogReply(reply,responseGeneration,logGeneration); })
   .catch(function(e){ cliLogRequestPending=false; cliLogSeq=''; try{ console.debug('[CLI] logs fetch error: '+e.message); }catch(_){} }); }catch(_){ cliLogRequestPending=false; }
 }
@@ -242,7 +246,7 @@ function cliStartLogPoller(){
   // /api/cli/logs poll competes with BondFs.exec's fetches for the last socket
   // and gets an in-flight bonded request force-closed (browser: "Load failed").
   cliStopLogPoller();
-  if (cliBondMode) return;
+  if (cliBondMode || cliLogsRefused) return;
   try {
     window.__cliPoller = setInterval(function(){
       if (cliBondMode) { cliStopLogPoller(); return; }  // stopped the moment we switch to bonded
@@ -279,13 +283,24 @@ function executeCommand(){
   // Verb only while pending; the reply's X-Cmd-Display replaces this line.
   if (cliOutput) { cliOutput.textContent += ('$ ' + pendingDisplay + '\n'); }
   try { console.debug('[CLI] fetch start: ' + pendingDisplay); } catch(_){}
+  // 401: this tab's own session ended (logout, revoke, or the user's own
+  // password change, which ends every web session). Keep only the verb and
+  // go to the sign-in page, which shows why. hw.postForm already rejects a
+  // 401 with auth_required; a raw 401 reply is handled the same way.
+  function signedOut(){
+    cliCommandPending=false; cliStopLogPoller();
+    __cliRemember(__cliVerb(command));
+    if (cliOutput) { cliOutput.textContent = outputBeforeCommand + '$ ' + __cliVerb(command) + '\n'; try{ localStorage.setItem('cliOutputHistory', cliOutput.textContent); }catch(_){} }
+    try { window.location.href = '/login'; } catch(_){}
+  }
   // This is the human terminal. Other /api/cli users default to machine mode
   // so their polls/buttons cannot answer a pending confirmation. The reply,
   // a refusal included, prints in the terminal, so no refusal toast.
   hw.postForm('/api/cli', { cmd: command, capture: '1', interactive: '1' }, { hwQuietRefusal: true })
-  .then(function(r){ var helpState=__helpStateFromResponse(r); var display=__cliReplyDisplay(r,command); return r.text().then(function(text){ return {result:text,helpState:helpState,display:display,status:r.status,ok:r.ok}; }); })
+  .then(function(r){ if(r.status===401){ return {signedOut:true}; } var helpState=__helpStateFromResponse(r); var display=__cliReplyDisplay(r,command); return r.text().then(function(text){ return {result:text,helpState:helpState,display:display,status:r.status,ok:r.ok}; }); })
   .then(function(reply){
     if(responseGeneration!==cliResponseGeneration){ return; }
+    if(reply.signedOut){ signedOut(); return; }
     cliCommandPending=false;
     __cliRemember(reply.display);
     if (cliOutput) { cliOutput.textContent = outputBeforeCommand + '$ ' + reply.display + '\n'; }
@@ -310,7 +325,7 @@ function executeCommand(){
     try{ localStorage.setItem('cliOutputHistory',cliOutput?cliOutput.textContent:''); }catch(_){}
     if(cliInput){ cliInput.value=''; cliInput.focus(); }
   })
-  .catch(function(e){ if(responseGeneration!==cliResponseGeneration){ return; } cliCommandPending=false; __cliRemember(__cliVerb(command)); if (cliOutput) { cliOutput.textContent = outputBeforeCommand + '$ ' + __cliVerb(command) + '\n'; } try { console.debug('[CLI] fetch error: ' + e.message); } catch(_){} var errorMsg='Error: ' + e.message + '\n'; if (cliOutput) { cliOutput.textContent += errorMsg; try{ localStorage.setItem('cliOutputHistory', cliOutput.textContent); }catch(_){} } if (cliInput) { cliInput.value=''; cliInput.focus(); } });
+  .catch(function(e){ if(responseGeneration!==cliResponseGeneration){ return; } if(e && e.message==='auth_required'){ signedOut(); return; } cliCommandPending=false; __cliRemember(__cliVerb(command)); if (cliOutput) { cliOutput.textContent = outputBeforeCommand + '$ ' + __cliVerb(command) + '\n'; } try { console.debug('[CLI] fetch error: ' + e.message); } catch(_){} var errorMsg='Error: ' + e.message + '\n'; if (cliOutput) { cliOutput.textContent += errorMsg; try{ localStorage.setItem('cliOutputHistory', cliOutput.textContent); }catch(_){} } if (cliInput) { cliInput.value=''; cliInput.focus(); } });
 }
 try { console.debug('[CLI] EOF'); } catch(_){}
 function clearHistory() {
@@ -338,6 +353,7 @@ function cliInitBondToggle(){
 }
 
 function cliSetTarget(bonded){
+  var wasBondMode = cliBondMode;
   cliBondMode = !!bonded;
   cliLogSeq = '';
   if(cliBondMode){ ++cliLogRequestGeneration; }
@@ -351,7 +367,10 @@ function cliSetTarget(bonded){
   if (cliOutput) {
     if (cliBondMode) {
       cliOutput.textContent = '[Bonded device CLI] Commands run on the bonded peer.\n';
-    } else {
+    } else if (wasBondMode) {
+      // Leaving the peer's CLI: drop its output. Not on the first call (the
+      // toggle appearing), which would wipe the local history; an account
+      // that may not read the mirror would never get it back.
       cliOutput.textContent = '';
       try { localStorage.setItem('cliOutputHistory', ''); } catch(_){}
     }

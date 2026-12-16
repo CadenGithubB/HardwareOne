@@ -15,8 +15,8 @@ esptool.py --chip esp32s3 --port /dev/cu.YOUR_PORT erase_flash
 ```
 
 Resolve and verify the exact USB port before running it. A complete erase also
-removes the recovery credential, so `setpin` must be run in the factory updater
-after provisioning.
+removes the recovery credential, so `setpsk` and `setpin` must be run in the
+factory updater after provisioning.
 
 ## Install the complete layout
 
@@ -50,8 +50,12 @@ deliberately leaves NVS and the NVS-key partition untouched, preserving
 per-device settings and recovery credentials.
 
 Blank OTA data boots the factory updater first. On its serial `hw1up>` prompt,
-run `setpin <12-to-63-character-passphrase>` and then `cancel` to select and
-boot the already-flashed main image.
+run `setpsk <wifi password>` (the `HW1-Recovery-XXXX` network's WPA2 password),
+`setpin <different http password>` (the HTTP password host tools use) and then
+`cancel` to select and boot the already-flashed main image. Each password is 12
+to 63 printable characters with no spaces, and the two must differ; the
+recovery network starts only when both are set (updater 1.2.0 or later). The
+main app's `otapin <wifi-password> <http-password>` sets the same pair.
 
 Do not use the main build's generic `idf.py flash` command: ESP-IDF selects the
 small factory app slot for that command. Recovery-layout builds block the stock

@@ -172,13 +172,17 @@ String hashUserPassword(const String& password);
 // without a password record, and
 // when the derivation itself fails. Call this WITHOUT the filesystem lock;
 // the file reads it does are short and released before the stretch.
-String deriveUserPasswordHash(const String& username, const String& password);
+// acceptPattern: also the gamepad pattern, for the display's own login only.
+String deriveUserPasswordHash(const String& username, const String& password,
+                              bool acceptPattern = false);
 
-// Compare an already-derived hash with the account's text and gamepad
-// credentials, re-reading them under the filesystem lock. Does not derive.
+// Compare an already-derived hash with the account's text credential (and
+// the gamepad pattern when acceptPattern), re-reading them under the
+// filesystem lock. Does not derive.
 // Callers that publish a session hold the filesystem lock across this and
 // the publish, so a password change during the stretch cannot publish.
-bool userPasswordHashMatches(const String& username, const String& derivedHash);
+bool userPasswordHashMatches(const String& username, const String& derivedHash,
+                             bool acceptPattern = false);
 
 // Reserved synthetic identity for an authenticated bonded master. A device that
 // presents a valid bond session token — validated against the live, AEAD-encrypted
@@ -459,8 +463,8 @@ CredentialCheck checkCredentialAttempt(CommandSource transport, const char* peer
 // this one is for kicking sessions, the clock is for invalidating caches).
 //
 // `exceptSid` (web only): keep this specific web SID alive even if it
-//   matches `username`. Used by self-password-change to keep the calling
-//   session active.
+//   matches `username`. No current caller passes one: a self password change
+//   ends every web session, the caller's included.
 // `exceptTransport`: keep this whole transport's session alive (the
 //   non-web transports use one-session-per-transport, so SID isn't enough
 //   to distinguish). Pass the calling task's transport when the caller is
@@ -471,7 +475,7 @@ int revokeUserSessions(const String& username,
                        CommandSource exceptTransport = SOURCE_INTERNAL);
 
 // Credentials validation helpers (moved from main .ino)
-bool isValidUser(const String& username, const String& password);
+bool isValidUser(const String& username, const String& password, bool acceptPattern = false);
 bool verifyUserPassword(const String& inputPassword, const String& storedHash);
 
 // User account ban (persisted in users.json "banned" field)
@@ -660,7 +664,7 @@ const char* cmd_user_deny(const String& argsInput);      // —           — pe
 const char* cmd_user_promote(const String& argsInput);   // bump        — gains admin perms (no kick: gained access)
 const char* cmd_user_demote(const String& argsInput);    // bump+revoke — admin session must restart with lower perms
 const char* cmd_user_delete(const String& argsInput);    // bump+revoke — account is gone, kick everywhere
-const char* cmd_user_changepassword(const String& argsInput);  // revoke other — keep calling session, kick the rest
+const char* cmd_user_changepassword(const String& argsInput);  // revoke — every web session, other transports but the caller's
 
 // Internal implementation shared between cmd_user_changepassword (CLI / OLED
 // / serial / BLE — invoked via executeCommand which installs identity) and
@@ -669,7 +673,7 @@ const char* cmd_user_changepassword(const String& argsInput);  // revoke other �
 // PRECONDITION: caller MUST have an ExecIdentityGuard active for the
 // requesting user's AuthContext. The function resolves the user via
 // currentExecUser() and reads the calling session's sid/transport via
-// currentAuthContext() to skip-revoke the caller's own session. Without an
+// currentAuthContext() to keep the caller's own non-web session. Without an
 // installed identity it fails with "Error: Not authenticated".
 //
 // Returns true when the password was changed. The message (always written,

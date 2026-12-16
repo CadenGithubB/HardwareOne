@@ -13,6 +13,11 @@
 // reports it as automations_file.
 constexpr uint32_t kAutomationsFileVersion = 2;
 
+// Most automations one device stores. `automation add` refuses a new one past
+// it and a restore refuses a file holding more; the scheduler cache and the
+// event cooldown table are sized to it.
+constexpr int kAutomationsMax = 64;
+
 #if ENABLE_AUTOMATION
 
 // Forward declarations
@@ -50,6 +55,11 @@ void notifyAutomationScheduler();
 // worked out again in the new zone, and the scheduler wakes. Intervals keep
 // theirs. File I/O: main loop or cmd_exec only.
 void automationZoneChanged();
+// The clock was first set this boot, or stepped while set (Clock's duties
+// drain): a clock trigger whose next run lies later than its next occurrence
+// from now (left by a wrong future clock) is pulled back to it, and the
+// scheduler wakes. Only lowers. File I/O: main loop or cmd_exec only.
+void automationClockClamp();
 
 // Event-bus hook: called by systemEventPost() from ANY task. Sets the
 // events-pending flag for subscribed kinds, or conservatively while the cache
@@ -76,6 +86,11 @@ bool sanitizeAutomationsJson(String& jsonRef, AutomationSanitizeCounts* counts =
 // set, interval and delay triggers count uptime and show no next run (null;
 // AutomationUptimeSchedule).
 String redactAutomationsJsonForResponse(const String& json);
+// One stored automation's steps (`;`-separated, conditional branches and
+// nested `automation add` payloads included) checked the way `automation add`
+// checks them: nullptr when none takes a password or other secret, else a
+// short reason. A verb this build does not know passes. Any task.
+const char* automationStepsSecretRefusal(const String& steps);
 // Reads automations.json. False when it is missing, unreadable or written by
 // newer firmware (a "version" above kAutomationsFileVersion): such a file is
 // not loaded, so nothing is changed and written back from it. The writer also
@@ -181,9 +196,12 @@ inline const char* automationSetSystemEnabled(bool) { return "Error: Automations
 inline void automationTick() {}
 inline void notifyAutomationScheduler() {}
 inline void automationZoneChanged() {}
+inline void automationClockClamp() {}
 inline void automationOnSystemEvent(uint8_t) {}
 inline bool sanitizeAutomationsJson(String&) { return false; }
 inline String redactAutomationsJsonForResponse(const String&) { return String(); }
+// No automations in this build: no command reads the file.
+inline const char* automationStepsSecretRefusal(const String&) { return nullptr; }
 inline bool writeAutomationsJsonAtomic(const String&) { return false; }
 struct AutomationSanitizeCounts;
 inline bool automationsSanitizeStore(AutomationSanitizeCounts* = nullptr, bool* = nullptr) { return false; }

@@ -21,9 +21,7 @@
 #include <mbedtls/x509_crt.h>
 #include <mbedtls/platform_util.h>
 #include <mbedtls/net_sockets.h>
-#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
-#include <esp_crt_bundle.h>
-#endif
+#include "System_TlsTrust.h"  // pinned CA / bundle, date check, client cipher suites
 #if CONFIG_MBEDTLS_SSL_PROTO_TLS1_3
 #include <psa/crypto.h>
 #endif
@@ -37,6 +35,12 @@
 
 #if ENABLE_BLE_PHONE_PIPE && !CONFIG_ESP_HTTP_CLIENT_ENABLE_CUSTOM_TRANSPORT
 #error "Phone HTTP routing requires CONFIG_ESP_HTTP_CLIENT_ENABLE_CUSTOM_TRANSPORT=y in the saved SDK choices"
+#endif
+// Without the bundle the esp_tls paths fall back to cacert_buf/cert_pem, which
+// verify with the stock callback: with certificate dates on, a pinned CA then
+// fails as "not yet valid" until a source sets the clock (ARTEX #53).
+#if CONFIG_MBEDTLS_HAVE_TIME_DATE && !CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+#error "The LLM HTTP client needs CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y while CONFIG_MBEDTLS_HAVE_TIME_DATE=y (its date-aware verify goes through the bundle hook)"
 #endif
 
 using hw1httptransport::Attempt;
@@ -64,9 +68,17 @@ struct PhoneTls {
   }
 };
 #endif
+// The admin-pinned CA for the esp_tls connection (attachTrust), parsed once
+// per request. The connection is destroyed before the request.
+struct PinnedCa {
+  mbedtls_x509_crt chain;
+  PinnedCa(){mbedtls_x509_crt_init(&chain);}
+  ~PinnedCa(){mbedtls_x509_crt_free(&chain);}
+};
 }
 struct LlmHttpIo {
   const char* ca=nullptr;
+  PinnedCa pinned;
   const std::atomic<bool>* cancelled=nullptr;
   std::atomic<bool> interrupted{false};
   uint32_t started=0,total=0,revision=0;
@@ -109,6 +121,43 @@ struct RequestSlot {
 #endif
 };
 RequestSlot requestSlots[2];
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+// esp_tls has no verify hook of its own. crt_bundle_attach is the one callback
+// that sees the mbedTLS config before the handshake, and esp_tls takes it over
+// cacert_buf, so the pinned CA goes through it too. It runs inside the connect
+// call on the request's own task: llmHttpIoConfigure records that task here and
+// llmHttpIoDestroy clears it (no thread_local: see System_Camera_DVP.cpp).
+struct TrustOwner {std::atomic<TaskHandle_t> task{nullptr};LlmHttpIo* io=nullptr;};
+TrustOwner trustOwners[2];  // one per request kind; each runs on its own task
+bool trustClaim(LlmHttpIo* io) {
+  const TaskHandle_t self=xTaskGetCurrentTaskHandle();
+  for(auto& owner:trustOwners)
+    if(owner.task.load(std::memory_order_acquire)==self){owner.io=io;return true;}
+  for(auto& owner:trustOwners) {
+    TaskHandle_t none=nullptr;
+    if(owner.task.compare_exchange_strong(none,self,std::memory_order_acq_rel)){owner.io=io;return true;}
+  }
+  return false;
+}
+void trustRelease(const LlmHttpIo* io) {
+  const TaskHandle_t self=xTaskGetCurrentTaskHandle();
+  for(auto& owner:trustOwners)
+    if(owner.task.load(std::memory_order_acquire)==self && owner.io==io) {
+      owner.io=nullptr;owner.task.store(nullptr,std::memory_order_release);
+    }
+}
+esp_err_t attachTrust(void* conf) {
+  auto* config=static_cast<mbedtls_ssl_config*>(conf);
+  const TaskHandle_t self=xTaskGetCurrentTaskHandle();
+  LlmHttpIo* io=nullptr;
+  for(auto& owner:trustOwners)
+    if(owner.task.load(std::memory_order_acquire)==self){io=owner.io;break;}
+  // esp_tls ignores the result; with no CA chain set the handshake fails closed.
+  if(!io)return ESP_FAIL;
+  if(io->ca[0]){TlsTrust::usePinned(config,&io->pinned.chain);return ESP_OK;}
+  return TlsTrust::useBundle(config);
+}
+#endif
 bool cancelled(const LlmHttpIo& io) {
   return io.interrupted.load() || io.cancelled->load() || uint32_t(millis()-io.started)>=io.total;
 }
@@ -332,13 +381,13 @@ bool connectDirect(LlmHttpIo& io,int port) {
     // The same public esp_tls backend used by esp_transport_ssl, with its real
     // asynchronous error handle. That stock wrapper does not copy async errors
     // into esp_transport_get_error_handle in the pinned SDK.
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+    config.crt_bundle_attach=attachTrust;  // pinned CA or bundle, plus the date check
+#else
     if(io.ca[0]) {
       config.cacert_buf=reinterpret_cast<const unsigned char*>(io.ca);
       config.cacert_bytes=strlen(io.ca)+1;
     }
-#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
-    else config.crt_bundle_attach=esp_crt_bundle_attach;
-#else
     else {io.failure=Failure::Trust;return false;}
 #endif
   }
@@ -403,7 +452,8 @@ bool configurePhoneTls(LlmHttpIo& io) {
   if(psa_crypto_init()!=PSA_SUCCESS)return false;
 #endif
   // Same linked mbedTLS defaults, entropy/DRBG and name verification as
-  // esp_tls_mbedtls.c. No private esp_tls fields or permissive callback.
+  // esp_tls_mbedtls.c. No private esp_tls fields; the verify callbacks only
+  // settle certificate dates (System_TlsTrust.cpp).
   if(mbedtls_ctr_drbg_seed(&t.rng,mbedtls_entropy_func,&t.entropy,nullptr,0)!=0 ||
      mbedtls_ssl_config_defaults(&t.config,MBEDTLS_SSL_IS_CLIENT,MBEDTLS_SSL_TRANSPORT_STREAM,MBEDTLS_SSL_PRESET_DEFAULT)!=0)
     return false;
@@ -415,10 +465,10 @@ bool configurePhoneTls(LlmHttpIo& io) {
   io.failure=Failure::Trust;
   if(io.ca[0]) {
     if(mbedtls_x509_crt_parse(&t.ca,reinterpret_cast<const unsigned char*>(io.ca),strlen(io.ca)+1)<0)return false;
-    mbedtls_ssl_conf_ca_chain(&t.config,&t.ca,nullptr);
+    TlsTrust::usePinned(&t.config,&t.ca);
   } else {
 #if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
-    if(esp_crt_bundle_attach(&t.config)!=ESP_OK)return false;
+    if(TlsTrust::useBundle(&t.config)!=ESP_OK)return false;
 #else
     return false;
 #endif
@@ -712,10 +762,14 @@ bool llmHttpIoConfigure(LlmHttpIo* io,esp_http_client_config_t& config) {
 #endif
   // Also configure the stock path for builds with the pipe disabled.
   if(io->secure) {
-    if(io->ca[0])config.cert_pem=io->ca;
 #if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
-    else config.crt_bundle_attach=esp_crt_bundle_attach;
+    // Both paths over esp_tls trust through attachTrust (connectDirect too).
+    if(io->ca[0] && mbedtls_x509_crt_parse(&io->pinned.chain,reinterpret_cast<const unsigned char*>(io->ca),
+                                           strlen(io->ca)+1)<0)return false;
+    if(!trustClaim(io))return false;
+    config.crt_bundle_attach=attachTrust;
 #else
+    if(io->ca[0])config.cert_pem=io->ca;
     else return false;
 #endif
   }
@@ -741,6 +795,9 @@ void llmHttpIoFinish(LlmHttpIo* io,bool completed) {
 }
 void llmHttpIoDestroy(LlmHttpIo* io) {
   if(!io)return;
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+  trustRelease(io);
+#endif
 #if ENABLE_BLE_PHONE_PIPE
   record(*io);
   esp_transport_destroy(io->transport);

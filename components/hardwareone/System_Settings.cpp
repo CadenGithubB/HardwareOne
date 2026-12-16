@@ -43,6 +43,11 @@
 #include "mbedtls/platform_util.h"
 #include "mbedtls/sha256.h"
 #include "esp_flash.h"
+#include "esp_random.h"        // esp_fill_random: the random device key
+#include "bootloader_random.h" // entropy source on for that draw
+#include "soc/soc_caps.h"      // SOC_WIFI_SUPPORTED / SOC_BT_SUPPORTED
+#include "nvs.h"               // the random device key's namespace
+#include "System_NvsSchema.h"  // nvsschema::mayWrite
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -713,7 +718,7 @@ const CommandEntry settingsCommands[] = {
   { "httpautostart", "Auto-start HTTP server at boot and on any later WiFi join (unless closehttp was run since the last openhttp): <0|1>", true, cmd_httpAutoStart, "Usage: httpautostart <0|1>" },
 #endif
 #if ENABLE_HTTPS
-  { "httpsenabled", "Enable/disable HTTPS: <0|1> (reboot required)", true, cmd_httpsEnabled, "Usage: httpsenabled <0|1>" },
+  { "httpsenabled", "HTTPS for the web UI: <0|1> (off by default; applies at the next web server start: reboot, or closehttp + openhttp from serial or the OLED; with 1 a failed HTTPS start leaves the web UI off)", true, cmd_httpsEnabled, "Usage: httpsenabled <0|1>" },
 #endif
   
   // Note: I2C settings are now handled by the modular registry in i2c_system.cpp
@@ -746,20 +751,30 @@ const size_t settingsCommandsCount = sizeof(settingsCommands) / sizeof(settingsC
 // ============================================================================
 
 // Cached device key. File-scope (not function-local) so selectDeviceKeyEpoch()
-// can install the candidate that actually opens the stored blobs before the
-// first decrypt happens.
+// can name its source and check it against the stored blobs.
 static String sDeviceKey;
 static bool sDeviceKeyInit = false;
-// A cached key is not necessarily a validated epoch: getDeviceEncryptionKey()
-// may have installed the current hardware derivation before stored blobs were
-// available. The boot fallback below must not mistake that cache for recovery.
+static const char* sDeviceKeySource = "none";
+// A cached key is not necessarily a checked one: getDeviceEncryptionKey()
+// may have run before the stored blobs were available. The boot fallback
+// below must not mistake that cache for the check.
 static bool sDeviceKeyEpochSelected = false;
+
+// Boards whose flash UID cannot be read use a random key drawn once and kept
+// in this NVS namespace (blob "rndkey", 32 bytes), so the key never derives
+// from the public MAC alone. `factoryreset all` erases it with the rest of
+// NVS: the board then counts as a new device for backups.
+static const char* kDeviceKeyNvsNamespace = "hw1devkey";
+static const char* kDeviceKeyNvsKey = "rndkey";
+constexpr size_t kDeviceKeyRandomLen = 32;
 
 // Combine two hardware identifiers into the at-rest key:
 // 1. eFuse MAC - unique per ESP32 chip (publicly visible via WiFi/BT)
 // 2. Flash chip unique ID - unique per flash chip (NOT publicly visible,
 //    requires physical SPI access to read)
-static String deriveDeviceKeyFromIds(uint64_t chipId, uint64_t flashUid) {
+// Not inlined (nor the random-key helper below): their buffers stay out of
+// getDeviceEncryptionKey's frame, which sits on G2's counted stack path.
+static __attribute__((noinline)) String deriveDeviceKeyFromIds(uint64_t chipId, uint64_t flashUid) {
   char combined[80];
   snprintf(combined, sizeof(combined), "%016llx:%016llx:HARDWAREONE_V1",
            (unsigned long long)chipId,
@@ -775,11 +790,75 @@ static String deriveDeviceKeyFromIds(uint64_t chipId, uint64_t flashUid) {
     snprintf(hexBuf + (i * 2), 3, "%02x", hash[i]);
   }
   hexBuf[64] = '\0';
+  mbedtls_platform_zeroize(hash, sizeof(hash));
   return String(hexBuf);
 }
 
+// The flash UID, or false when it cannot be read or is a blank value (0 or
+// all-FF) that carries nothing secret. A few tries ride out a transient read
+// failure, which would otherwise put this boot on the random key.
+static bool readFlashUid(uint64_t& uid) {
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    uint64_t v = 0;
+    if (esp_flash_read_unique_chip_id(NULL, &v) == ESP_OK && v != 0 && v != UINT64_MAX) {
+      uid = v;
+      return true;
+    }
+  }
+  uid = 0;
+  return false;
+}
+
+// Reads this board's random device key, drawing and storing it the first
+// time. False when NVS cannot give or keep one (the caller then has no key);
+// an entry of the wrong size is never overwritten.
+static bool loadOrCreateRandomDeviceKey(uint8_t out[kDeviceKeyRandomLen]) {
+  nvs_handle_t h;
+  if (nvs_open(kDeviceKeyNvsNamespace, NVS_READWRITE, &h) != ESP_OK) return false;
+  size_t len = kDeviceKeyRandomLen;
+  esp_err_t err = nvs_get_blob(h, kDeviceKeyNvsKey, out, &len);
+  if (err == ESP_OK && len == kDeviceKeyRandomLen) {
+    nvs_close(h);
+    return true;
+  }
+  if (err != ESP_ERR_NVS_NOT_FOUND || !nvsschema::mayWrite(h, kDeviceKeyNvsNamespace)) {
+    nvs_close(h);
+    mbedtls_platform_zeroize(out, kDeviceKeyRandomLen);
+    return false;
+  }
+  // Drawn during boot, before the radios start: on radio targets the RNG is
+  // only truly random with an entropy source on, so the SAR ADC source is
+  // switched on for the draw (targets without a radio keep it on already).
+#if SOC_WIFI_SUPPORTED || SOC_BT_SUPPORTED
+  bootloader_random_enable();
+#endif
+  esp_fill_random(out, kDeviceKeyRandomLen);
+#if SOC_WIFI_SUPPORTED || SOC_BT_SUPPORTED
+  bootloader_random_disable();
+#endif
+  const bool ok = nvs_set_blob(h, kDeviceKeyNvsKey, out, kDeviceKeyRandomLen) == ESP_OK &&
+                  nvs_commit(h) == ESP_OK;
+  nvs_close(h);
+  if (!ok) mbedtls_platform_zeroize(out, kDeviceKeyRandomLen);
+  return ok;
+}
+
+// The random device key as key text (64 hex), or empty when there is none.
+static __attribute__((noinline)) String randomDeviceKeyText() {
+  uint8_t rnd[kDeviceKeyRandomLen];
+  if (!loadOrCreateRandomDeviceKey(rnd)) return String();
+  char hexBuf[kDeviceKeyRandomLen * 2 + 1];
+  for (size_t i = 0; i < kDeviceKeyRandomLen; i++) {
+    snprintf(hexBuf + (i * 2), 3, "%02x", rnd[i]);
+  }
+  String out(hexBuf);
+  mbedtls_platform_zeroize(rnd, sizeof(rnd));
+  mbedtls_platform_zeroize(hexBuf, sizeof(hexBuf));
+  return out;
+}
+
 // Short non-reversible key identifier for durable logs: lets system-events.log
-// show WHICH key epoch each boot ran under without disclosing key material.
+// show WHICH key each boot ran under without disclosing key material.
 static String deviceKeyFingerprint(const String& keyMaterial) {
   uint8_t hash[32];
   mbedtls_sha256((const uint8_t*)keyMaterial.c_str(), keyMaterial.length(), hash, 0);
@@ -791,24 +870,31 @@ static String deviceKeyFingerprint(const String& keyMaterial) {
   return String(fp);
 }
 
+// Empty when no key is available (flash UID unreadable and NVS unusable):
+// sealing and opening then fail for the rest of this boot. Not retried, so
+// the entropy source is never switched on once the radios run.
 String getDeviceEncryptionKey() {
+  static bool sDeviceKeyUnavailable = false;
   // Cache the key so we only generate (and log) once per boot
-  if (sDeviceKeyInit) {
+  if (sDeviceKeyInit || sDeviceKeyUnavailable) {
     return sDeviceKey;
   }
 
   DEBUG_SYSTEMF("[Encryption] Generating device encryption key");
 
-  uint64_t chipId = ESP.getEfuseMac();
-
   uint64_t flashUid = 0;
-  esp_err_t err = esp_flash_read_unique_chip_id(NULL, &flashUid);
-  if (err != ESP_OK) {
-    DEBUG_SYSTEMF("[Encryption] Warning: could not read flash UID (0x%x), using MAC only", err);
-    flashUid = 0;
+  if (readFlashUid(flashUid)) {
+    sDeviceKey = deriveDeviceKeyFromIds(ESP.getEfuseMac(), flashUid);
+    sDeviceKeySource = "mac+flashUID";
+  } else {
+    sDeviceKey = randomDeviceKeyText();
+    if (sDeviceKey.length() == 0) {
+      ERROR_SYSTEMF("[Encryption] Flash UID unreadable and no stored random key: secrets cannot be sealed or opened");
+      sDeviceKeyUnavailable = true;
+      return String();
+    }
+    sDeviceKeySource = "random (NVS hw1devkey; flash UID unreadable)";
   }
-
-  sDeviceKey = deriveDeviceKeyFromIds(chipId, flashUid);
   sDeviceKeyInit = true;
   DEBUG_SYSTEMF("[Encryption] Key generated, length=%d", sDeviceKey.length());
   return sDeviceKey;
@@ -822,6 +908,7 @@ String getDeviceFingerprint() {
   // a one-way fingerprint that is safe to include in backup files.
   // Cannot be reversed to recover the encryption key.
   String key = getDeviceEncryptionKey();
+  if (key.length() == 0) return String();  // no key: never cache a shared fingerprint
   String input = key + ":HWBACKUP_DEVICE_FINGERPRINT_1";
   secureClearString(key);
 
@@ -844,8 +931,8 @@ String getDeviceFingerprint() {
 // AES-256-GCM. The key is SHA-256("hw1-atrest-1-secret:" || device key text);
 // the key id is the first 4 bytes of SHA-256("hw1-atrest-1-keyid:" || device
 // key text) and names the key without giving it away, so a value sealed on
-// another board (or under the other key epoch, selectDeviceKeyEpoch) is told
-// apart from a damaged one. The header text "enc1:<key id>" is the additional
+// another board (or under a key this board no longer uses) is told apart
+// from a damaged one. The header text "enc1:<key id>" is the additional
 // data, and the tag makes a changed or wrong-key value fail, never open as
 // garbage. The digit after "enc" is the envelope version: a later release
 // that needs another cipher or key writes "enc2:", which this firmware
@@ -1021,6 +1108,7 @@ const char* secretOpenText(SecretOpen v) {
 String encryptString(const String& password) {
   if (password.length() == 0) return "";
   String keyMaterial = getDeviceEncryptionKey();
+  if (keyMaterial.length() == 0) return "";  // no device key (logged there)
   String output = secretSeal(keyMaterial, (const uint8_t*)password.c_str(), password.length());
   secureClearString(keyMaterial);
   DEBUG_STORAGEF("[secret] String sealed (len=%d)", output.length());
@@ -1032,6 +1120,7 @@ String decryptString(const String& encryptedPassword, bool internalResult) {
     return "";
   }
   String keyMaterial = getDeviceEncryptionKey();
+  if (keyMaterial.length() == 0) return "";  // no device key (logged there)
   uint8_t* plaintext = nullptr;
   size_t plaintextLen = 0;
   const SecretOpen verdict = secretOpen(keyMaterial, encryptedPassword.c_str(), &plaintext, &plaintextLen);
@@ -1072,7 +1161,7 @@ bool setInternalSecretSetting(String& field,const String& value,const SettingEnt
 // Count of stored AES blobs that failed to decrypt during this boot's load.
 // While non-zero, the save path refuses to replace a stored blob with "" —
 // the RAM emptiness is damage, not intent, and the blob is still recoverable
-// once the key epoch is right again.
+// once this boot's device key opens it again.
 static int sSecretLoadFailures = 0;
 
 int secretLoadFailureCount() { return sSecretLoadFailures; }
@@ -1136,9 +1225,9 @@ String getSecret(JsonObjectConst obj, const char* key) {
   return decryptString(String(enc));
 }
 
-// Does `blob` open under `keyMaterial`? Used by selectDeviceKeyEpoch to pick
-// the key derivation that opens the stored secrets. The key id and the tag
-// make this exact: a wrong key never passes.
+// Does `blob` open under `keyMaterial`? Used by selectDeviceKeyEpoch to count
+// the stored secrets this boot's key opens. The key id and the tag make this
+// exact: a wrong key never passes.
 static bool aesBlobDecryptsWith(const String& keyMaterial, const char* blob) {
   return secretOpen(keyMaterial, blob, nullptr, nullptr) == SecretOpen::Ok;
 }
@@ -1953,20 +2042,16 @@ bool readDebugJson() {
 }
 
 // ============================================================================
-// Device-key epoch selection (boot self-healing)
+// Device-key check (boot)
 // ============================================================================
 // The at-rest key is derived from eFuse MAC + the flash chip unique ID
-// (esp_flash_read_unique_chip_id). That read can transiently fail (-> UID 0,
-// getDeviceEncryptionKey), and secrets saved on such a boot are under the
-// MAC-only key: every stored secret would then decrypt to ""/garbage on the
-// next boot, and the next save
-// clobbers the still-recoverable blobs. Before anything decrypts, test the
-// stored blobs against both derivations and adopt the one that actually opens
-// them. The stored blobs are the sealed values of settings.json and the
-// ESP-NOW identity file's secret; the counts in the log line cover both.
-// The outcome is logged durably (system-events.log) on every boot.
-// (Keys from older builds, such as the byte-swapped UID of earlier IDF
-// releases, are not tried: 1.0 boards start erased.)
+// (esp_flash_read_unique_chip_id), or is the board's random NVS key when that
+// UID cannot be read (getDeviceEncryptionKey). There is exactly one key per
+// board: no MAC-only fallback is tried or adopted. Before anything decrypts,
+// count how many stored blobs it opens and log that durably
+// (system-events.log) on every boot. The stored blobs are the sealed values
+// of settings.json and the ESP-NOW identity file's secret. Blobs that do not
+// open stay on disk untouched (putSecretPreserving).
 
 static void collectAesBlobs(JsonVariantConst v, String* out, int cap, int& n) {
   if (n >= cap) return;
@@ -1993,52 +2078,36 @@ static void selectDeviceKeyEpoch(const JsonDocument& doc) {
   if (espnowIdentityStoredSealedKey(blobs[nBlobs])) nBlobs++;
 #endif
 
-  uint64_t chipId = ESP.getEfuseMac();
-  uint64_t flashUid = 0;
-  bool uidOk = (esp_flash_read_unique_chip_id(NULL, &flashUid) == ESP_OK);
-  if (!uidOk) flashUid = 0;
-
-  String cand[2];
-  const char* candName[2];
-  int nCand = 0;
-  cand[nCand] = deriveDeviceKeyFromIds(chipId, flashUid);
-  candName[nCand++] = uidOk ? "mac+flashUID" : "mac+0 (flashUID read FAILED)";
-  if (uidOk && flashUid != 0) {
-    cand[nCand] = deriveDeviceKeyFromIds(chipId, 0);
-    candName[nCand++] = "mac+0 (secrets saved while the flashUID read failed)";
-  }
-
-  int okCount[2] = {0, 0};
-  int best = 0;
-  for (int c = 0; c < nCand; c++) {
+  String key = getDeviceEncryptionKey();
+  int okCount = 0;
+  if (key.length() > 0) {
     for (int b = 0; b < nBlobs; b++) {
-      if (aesBlobDecryptsWith(cand[c], blobs[b].c_str())) okCount[c]++;
+      if (aesBlobDecryptsWith(key, blobs[b].c_str())) okCount++;
     }
-    if (okCount[c] > okCount[best]) best = c;
   }
-
-  sDeviceKey = cand[best];
-  sDeviceKeyInit = true;
   sDeviceKeyEpochSelected = true;
 
-  if (nBlobs == 0) {
+  if (key.length() == 0) {
+    logSystemEvent("CRYPTO", "device key: NONE (flash UID unreadable, no NVS key) — %d stored secrets PRESERVED, not opened",
+                   nBlobs);
+  } else if (nBlobs == 0) {
     logSystemEvent("CRYPTO", "device key: %s (fp %s) — no stored secrets to validate against",
-                   candName[best], deviceKeyFingerprint(sDeviceKey).c_str());
+                   sDeviceKeySource, deviceKeyFingerprint(key).c_str());
   } else {
     logSystemEvent("CRYPTO", "device key: %s (fp %s) opens %d/%d stored secrets%s",
-                   candName[best], deviceKeyFingerprint(sDeviceKey).c_str(),
-                   okCount[best], nBlobs,
-                   okCount[best] == nBlobs ? "" : " — UNREADABLE SECRETS PRESERVED, not clobbered");
+                   sDeviceKeySource, deviceKeyFingerprint(key).c_str(),
+                   okCount, nBlobs,
+                   okCount == nBlobs ? "" : " — UNREADABLE SECRETS PRESERVED, not clobbered");
   }
+  secureClearString(key);
 }
 
 void ensureDeviceKeyEpochSelected() {
   if (sDeviceKeyEpochSelected) return;
-  // A missing, unreadable or not-yet-parsed settings.json must not disable
-  // recovery of a standalone ESP-NOW identity. selectDeviceKeyEpoch() always
-  // adds that file's sealed secret to its candidates; this empty document
-  // simply means there are no settings blobs to add. With no stored secrets
-  // at all, this retains the ordinary current-hardware derivation.
+  // A missing, unreadable or not-yet-parsed settings.json still gets the boot
+  // check: selectDeviceKeyEpoch() always adds the ESP-NOW identity file's
+  // sealed secret; this empty document simply means there are no settings
+  // blobs to add. With no stored secrets at all, this only logs the key source.
   JsonDocument empty;
   selectDeviceKeyEpoch(empty);
 }
@@ -2233,7 +2302,7 @@ bool readSettingsJson() {
 
   registerAllSettingsModules();
 
-  // Pick the key epoch that opens the stored secrets BEFORE anything decrypts.
+  // Check the device key against the stored secrets BEFORE anything decrypts.
   // It also resets the damaged-secret count, so every reader below adds to it.
   selectDeviceKeyEpoch(doc);
 
@@ -2408,7 +2477,7 @@ const char* cmd_httpsEnabled(const String& argsInput) {
   if (v < 0) return kCommandReplyNotOnOff;
   const bool enabled = (v == 1);
   setSetting(gSettings.httpsEnabled, enabled);
-  snprintf(getDebugBuffer(), 1024, "httpsenabled set to %s (takes effect after reboot)", enabled ? "1" : "0");
+  snprintf(getDebugBuffer(), 1024, "httpsenabled set to %s (applies at the next web server start: reboot, or closehttp + openhttp from serial or the OLED)", enabled ? "1" : "0");
   return getDebugBuffer();
 }
 #endif
@@ -4016,7 +4085,7 @@ const CommandEntry settingEditorCommands[] = {
   { "notifydeviceg2",             "Enable/disable G2 lens notification cards",  true, cmd_set_notifydeviceg2,             "Usage: notifydeviceg2 <0|1>" },
   { "notifydeviceapp",            "Enable/disable Android app notification cards", true, cmd_set_notifydeviceapp,
     "Usage: notifydeviceapp <0|1>\n  Cards go only to BLE sessions that are logged in; an unauthenticated app sees none." },
-  { "espnowcapturetosd",          "Capture ESP-NOW frames to the SD card",      true, cmd_set_espnowcapturetosd,          "Usage: espnowcapturetosd <0|1>\n  Needs an SD card mounted; frames are appended as they arrive." },
+  { "espnowcapturetosd",          "Capture ESP-NOW frames to the SD card",      true, cmd_set_espnowcapturetosd,          "Usage: espnowcapturetosd <0|1>\n  Needs an SD card mounted. Sent frames and frames received from paired devices are saved; capture stops at 64 MB per boot." },
   { "espnowcaptureskipheartbeats", "Omit heartbeat frames from the ESP-NOW capture", true, cmd_set_espnowcaptureskipheartbeats, "Usage: espnowcaptureskipheartbeats <0|1>" },
   { "wifiautostart", "Connect to a saved WiFi network at boot: <0|1>", true, cmd_set_wifiautostart, "Usage: wifiautostart <0|1>" },
   { "espnowautostart", "Start ESP-NOW at boot", true, cmd_set_espnowautostart, "Usage: espnowautostart <0|1>" },

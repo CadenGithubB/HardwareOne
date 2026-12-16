@@ -92,6 +92,10 @@
 #include "esp_https_server.h"
 #include "mbedtls/x509_crt.h"
 #include <time.h>
+#include "System_WiFi.h"  // cmd_certgen: a certificate for HTTPS with none on file
+#if ENABLE_OLED_DISPLAY
+#include "OLED_UI.h"      // oledToastShow: the web UI stayed off (HTTPS start failed)
+#endif
 #endif
 
 #if ENABLE_WEB_BLUETOOTH
@@ -142,10 +146,16 @@ std::atomic<int> gWebCmdWaiters{0};
 static std::atomic<bool> sHttpStopPending{false};
 static void webInvalidateAllSessionEpochs();
 static void webRepublishLiveSessionEpochs();
+#if ENABLE_HTTPS
+static void httpsRedirectStop();
+#endif
 
 // Common bookkeeping for a completed stop. Callers previously open-coded this
 // in three places (closewifi, closehttp, radio power-off) and drifted.
 static void httpServerStopFinish() {
+#if ENABLE_HTTPS
+  httpsRedirectStop();  // port 80 lives only as long as the HTTPS server
+#endif
   webInvalidateAllSessionEpochs();
   server = nullptr;
   gServerIsHttps = false;
@@ -1621,6 +1631,25 @@ static String redactWebCommandResult(const String& output,
   if (lineEnd >= 0) rebuilt += safe.substring(lineEnd);
   return rebuilt;
 }
+
+// The copy of a web command's result that goes to the shared mirror. A
+// non-admin may clear their own screen but not the screens of those reading
+// the mirror. Their copy turns every control byte but tab and newline (and
+// DEL) into '?', as appendCommandToFeed does: removing only the exact
+// clear-screen sequence in one pass let a nested one re-form.
+static String webSharedCommandResult(const String& result, const AuthContext& ctx) {
+  if (isAdminUser(ctx.user)) return result;
+  String shared;
+  for (unsigned int i = 0; i < result.length(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(result[i]);
+    if ((c < 0x20 && c != '\t' && c != '\n') || c == 0x7F) {
+      if (!shared.length()) shared = result;  // copy only when something changes
+      shared.setCharAt(i, '?');
+    }
+  }
+  return shared.length() ? shared : result;
+}
+
 void streamCliContent(httpd_req_t* req, const String& username);
 void streamAutomationsContent(httpd_req_t* req, const String& username);
 void streamFilesContent(httpd_req_t* req, const String& username);
@@ -1985,13 +2014,14 @@ esp_err_t handleFileRead(httpd_req_t* req) {
     httpd_resp_send(req, "Invalid filename", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
   }
-  DEBUG_STORAGEF("[handleFileRead] Raw name parameter: %s", name);
+  DEBUG_STORAGEF("[handleFileRead] Raw name parameter: %s", LogSafeText(name).c_str());
 
   // Decode the complete URL-encoding alphabet.  The migration backup client
   // must be able to round-trip names containing '+', '#', '%' and UTF-8, not
   // just the two sequences the old hand-written decoder recognized.
   String path = urlDecode(String(name));
-  DEBUG_STORAGEF("[handleFileRead] Decoded path: %s", path.c_str());
+  const String pathLog = logSafeField(path, 128);
+  DEBUG_STORAGEF("[handleFileRead] Decoded path: %s", pathLog.c_str());
 
   // Keep the 403 response for "admin-only path, non-admin caller" so users
   // get a clear message rather than an ambiguous "not found". The
@@ -2025,7 +2055,7 @@ esp_err_t handleFileRead(httpd_req_t* req) {
   // transfer: a stalled client must not keep the sensors idle.
   pollResume();
   if (!f) {
-    WARN_STORAGEF("File not found or access denied: %s", path.c_str());
+    WARN_STORAGEF("File not found or access denied: %s", pathLog.c_str());
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_send(req, "File not found", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
@@ -2105,7 +2135,8 @@ esp_err_t handleFileWrite(httpd_req_t* req) {
     name = urlDecode(extractFormField(s, "name"));
     content = urlDecode(extractFormField(s, "content"));
   }
-  DEBUG_STORAGEF("[handleFileWrite] Parsed params - name: '%s', content length: %d", name.c_str(), content.length());
+  const String nameLog = logSafeField(name, 128);
+  DEBUG_STORAGEF("[handleFileWrite] Parsed params - name: '%s', content length: %d", nameLog.c_str(), content.length());
 
   if (name.length() == 0) {
     ERROR_WEBF("No name parameter in file write");
@@ -2122,7 +2153,7 @@ esp_err_t handleFileWrite(httpd_req_t* req) {
     return ESP_OK;
   }
 
-  DEBUG_STORAGEF("[handleFileWrite] Opening file for write: %s", name.c_str());
+  DEBUG_STORAGEF("[handleFileWrite] Opening file for write: %s", nameLog.c_str());
 
   FsLockGuard fsGuard("handleFileWrite");
 
@@ -2136,7 +2167,7 @@ esp_err_t handleFileWrite(httpd_req_t* req) {
   // leaves the previous file intact.
   VFS::StagedWrite save("web.filewrite");
   if (!VFS::canWriteGuarded(name, ctx)) {
-    ERROR_STORAGEF("Write denied: %s", name.c_str());
+    ERROR_STORAGEF("Write denied: %s", nameLog.c_str());
     sendJsonResponse(req, "{\"success\":false, \"error\":\"Writes to this path are not allowed\"}");
     return ESP_OK;
   }
@@ -2409,7 +2440,7 @@ esp_err_t handleFileUpload(httpd_req_t* req) {
     // applies the write rules.
     String normalizedPath;
     if (!normalizeFsPath(path, normalizedPath)) {
-      WARN_SYSTEMF("[handleFileUpload] BLOCKED: Invalid path: %s", path.c_str());
+      WARN_SYSTEMF("[handleFileUpload] BLOCKED: Invalid path: %s", logSafeField(path, 128).c_str());
       return false;
     }
     path = normalizedPath;
@@ -2574,7 +2605,7 @@ esp_err_t handleFileUpload(httpd_req_t* req) {
 
         if (field == F_PATH) {
           if (c == '&' && urlState == 0) {
-            DEBUG_STORAGEF("[handleFileUpload] PATH parsed: %s", path.c_str());
+            DEBUG_STORAGEF("[handleFileUpload] PATH parsed: %s", logSafeField(path, 128).c_str());
             field = F_BINARY;
             expect = "binary=";
             expectPos = 0;
@@ -2815,24 +2846,27 @@ esp_err_t handlePasswordChangePage(httpd_req_t* req) {
       return ESP_OK;
     }
     String body(bodyBuf.c_str());
+    ScopedStringZeroize bodyZeroize(body);  // the copies of the passwords leave no trace in freed heap
     bodyBuf.data.reset();
     String current = urlDecode(extractFormField(body, "currentPassword"));
+    ScopedStringZeroize currentZeroize(current);
     String newp = urlDecode(extractFormField(body, "newPassword"));
+    ScopedStringZeroize newpZeroize(newp);
     String conf = urlDecode(extractFormField(body, "confirmPassword"));
+    ScopedStringZeroize confZeroize(conf);
 
     // Delegate to the shared userChangePasswordCore() helper (System_User.cpp)
     // so this surface stays in lockstep with the CLI/OLED/BLE path. The helper
     // resolves the user via currentExecUser() and calls revokeUserSessions()
-    // to log out the user's other sessions across all transports — behavior
-    // the previous inline implementation was missing (changing a password via
-    // web left every other session still valid).
+    // to log out every web session of the user, this one included, and every
+    // other transport's session.
     //
     // Identity install: ExecIdentityGuard puts ctx (the WEB_AUTH_OR_RETURN-
     // resolved AuthContext for this request) into the calling task's TLS
     // slot. currentExecUser() then returns ctx.user, and currentAuthContext()
-    // returns ctx (so revoke skips ctx.sid + SOURCE_WEB and the user's own
-    // browser tab stays logged in). RAII restores any prior identity on
-    // return.
+    // returns ctx. The revoke ends this browser's session too, so success
+    // sends the user to /login, where the stored reason says why. RAII
+    // restores any prior identity on return.
     //
     // This still runs on httpd (not the executor): the helper writes its
     // message into this local buffer and reports success as its return
@@ -2853,8 +2887,9 @@ esp_err_t handlePasswordChangePage(httpd_req_t* req) {
       return ESP_OK;
     }
 
+    // This session was revoked with the rest; log in with the new password.
     httpd_resp_set_status(req, "303 See Other");
-    httpd_resp_set_hdr(req, "Location", "/dashboard");
+    httpd_resp_set_hdr(req, "Location", "/login");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
     httpd_resp_send(req, "", 0);
     return ESP_OK;
@@ -3108,6 +3143,20 @@ esp_err_t handleUserSettingsSet(httpd_req_t* req) {
     return ESP_OK;
   }
 
+  // A theme is one of the three the pages and resolveUserThemePref know.
+  {
+    JsonVariantConst theme = patch.as<JsonObjectConst>()["theme"];
+    const char* value = theme.is<const char*>() ? theme.as<const char*>() : nullptr;
+    if (!theme.isUnbound() &&
+        !(value && (strcmp(value, "light") == 0 || strcmp(value, "dark") == 0 ||
+                    strcmp(value, "system") == 0))) {
+      DEBUG_HTTPF("[UserSettings] POST invalid theme user=%s userId=%u", ctx.user.c_str(), (unsigned)userId);
+      httpd_resp_set_status(req, "400 Bad Request");
+      sendJsonResponse(req, "{\"success\":false, \"error\":\"invalid_theme\"}");
+      return ESP_OK;
+    }
+  }
+
   {
     const char* theme = patch["theme"] | "";
     if (theme && theme[0]) {
@@ -3217,6 +3266,13 @@ esp_err_t handleLogs(httpd_req_t* req) {
     return ESP_OK;
   }
   if (!webGuestAccessAllowed(req, ctx)) return ESP_OK;
+  // The mirror holds every account's commands: administrators only. The
+  // route gate (webApiAdminOnly) says the same; this keeps it true however
+  // the request-target was spelled.
+  if (!isAdminUser(ctx.user)) {
+    webSendAdminRequired(req);
+    return ESP_OK;
+  }
   DEBUG_HTTPF("[LOGS_DEBUG] Auth OK for user '%s'", ctx.user.c_str());
   const TransportSessionEpoch logsSessionEpoch =
       captureTransportSessionEpoch(ctx);
@@ -3673,7 +3729,7 @@ esp_err_t handleCliCommand(httpd_req_t* req) {
   if (webSessionStillLive && !doValidate && !ownsInteractiveResult) {
     // Route output to configured sinks (web + log). HTTP response is sent below.
     DEBUG_CMD_FLOWF("[web.cli] routing output len=%d", redactedOut.length());
-    broadcastOutput(redactedOut, uc.ctx);
+    broadcastOutput(webSharedCommandResult(redactedOut, ctx), uc.ctx);
   }
 
   // Guard: if the command killed the HTTP server (e.g. closewifi), req is
@@ -3851,7 +3907,8 @@ esp_err_t handlePing(httpd_req_t* req) {
 
   httpd_resp_set_type(req, "application/json");
 
-  // No device fingerprint: it is what a backup claims to prove "this device".
+  // No device fingerprint (it is what a backup claims to prove "this device")
+  // and no MAC: any page on the network can read this reply.
   char json[512];
 #if ENABLE_MIGRATION_TOOL
   const char* pendingConfirm = migrationRestoreAwaitingConfirm() ? "true" : "false";
@@ -3860,18 +3917,16 @@ esp_err_t handlePing(httpd_req_t* req) {
 #endif
 #if ENABLE_HTTPS
   snprintf(json, sizeof(json),
-    "{\"ok\":true,\"hostname\":\"%s\",\"mac\":\"%s\",\"firmwareVersion\":\"%s\",\"acceptingRestore\":%s,\"pendingConfirm\":%s,\"https\":%s}",
+    "{\"ok\":true,\"hostname\":\"%s\",\"firmwareVersion\":\"%s\",\"acceptingRestore\":%s,\"pendingConfirm\":%s,\"https\":%s}",
     netHostname(),
-    SelfDevice::macString().c_str(),
     SelfDevice::firmwareVersion(),
     gAcceptingRestore ? "true" : "false",
     pendingConfirm,
     gSettings.httpsEnabled ? "true" : "false");
 #else
   snprintf(json, sizeof(json),
-    "{\"ok\":true,\"hostname\":\"%s\",\"mac\":\"%s\",\"firmwareVersion\":\"%s\",\"acceptingRestore\":%s,\"pendingConfirm\":%s}",
+    "{\"ok\":true,\"hostname\":\"%s\",\"firmwareVersion\":\"%s\",\"acceptingRestore\":%s,\"pendingConfirm\":%s}",
     netHostname(),
-    SelfDevice::macString().c_str(),
     SelfDevice::firmwareVersion(),
     gAcceptingRestore ? "true" : "false",
     pendingConfirm);
@@ -3895,6 +3950,34 @@ esp_err_t handleLogout(httpd_req_t* req) {
 // ============================================================================
 
 // Full-page Login: GET shows form, POST validates and sets cookie session
+// A browser sends Origin on every form POST. A page on another site that
+// submits a sign-in (login CSRF, or spending this client's lockout budget with
+// wrong passwords) carries its own origin, or "null" from a sandbox. The UI is
+// reached directly, so the Origin must name the Host the request went to. No
+// Origin at all (curl, scripts) is allowed.
+static bool webCredentialPostOriginAllowed(httpd_req_t* req) {
+  const size_t originLen = httpd_req_get_hdr_value_len(req, "Origin");
+  if (originLen == 0) return true;
+  char origin[160];
+  char host[128];
+  if (originLen >= sizeof(origin) ||
+      httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) != ESP_OK ||
+      httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) {
+    return false;
+  }
+  const char* originHost = nullptr;
+  if (strncasecmp(origin, "http://", 7) == 0) originHost = origin + 7;
+  else if (strncasecmp(origin, "https://", 8) == 0) originHost = origin + 8;
+  return originHost && strcasecmp(originHost, host) == 0;  // "null" has no scheme
+}
+
+static esp_err_t webSendCrossSiteRefused(httpd_req_t* req) {
+  httpd_resp_set_status(req, "403 Forbidden");
+  httpd_resp_set_type(req, "text/plain");
+  httpd_resp_send(req, "403 Forbidden: cross-site sign-in refused", HTTPD_RESP_USE_STRLEN);
+  return ESP_OK;
+}
+
 esp_err_t handleLogin(httpd_req_t* req) {
   // Permanent IP ban — return 403 before rendering any page
   {
@@ -3937,14 +4020,18 @@ esp_err_t handleLogin(httpd_req_t* req) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No body");
     return ESP_FAIL;
   }
+  // Before the body is read and before any attempt counts toward the lockout.
+  if (!webCredentialPostOriginAllowed(req)) return webSendCrossSiteRefused(req);
   WebBodyBuffer bodyBuf = webReadRequestBody(req, 2048, "http.login");
   if (!bodyBuf.ok()) {
     webSendBodyReadError(req, bodyBuf.status);
     return ESP_FAIL;
   }
   String body(bodyBuf.c_str());
+  ScopedStringZeroize bodyZeroize(body);  // the password copies leave no trace in freed heap
   String u = urlDecode(extractFormField(body, "username"));
   String p = urlDecode(extractFormField(body, "password"));
+  ScopedStringZeroize passwordZeroize(p);
   u.trim();
   // Echo-safe copy for the form; auth still uses the full submitted username
   // so pre-allowlist accounts are not locked out. Register intake is capped
@@ -4148,6 +4235,7 @@ static esp_err_t sendRegisterFailPage(httpd_req_t* req, const char* message) {
 // Registration submit: validates the form and files the request with the
 // account owner (submitAccountRequest); no command line is built.
 esp_err_t handleRegisterSubmit(httpd_req_t* req) {
+  if (!webCredentialPostOriginAllowed(req)) return webSendCrossSiteRefused(req);
   String ip;
   getClientIp(req, ip);
   {
@@ -4173,6 +4261,7 @@ esp_err_t handleRegisterSubmit(httpd_req_t* req) {
   }
 
   String body;
+  ScopedStringZeroize bodyZeroize(body);  // the password copies leave no trace in freed heap
   {
     WebBodyBuffer bodyBuf = webReadRequestBody(req, 2048, "http.reg.post");
     if (!bodyBuf.ok()) {
@@ -4188,7 +4277,9 @@ esp_err_t handleRegisterSubmit(httpd_req_t* req) {
 
   String username = urlDecode(extractFormField(body, "username"));
   String password = urlDecode(extractFormField(body, "password"));
+  ScopedStringZeroize passwordZeroize(password);
   String confirmPassword = urlDecode(extractFormField(body, "confirm_password"));
+  ScopedStringZeroize confirmZeroize(confirmPassword);
   username.trim();
 
   if (username.length() == 0 || password.length() == 0 || confirmPassword.length() == 0) {
@@ -4292,7 +4383,7 @@ esp_err_t handleFilesList(httpd_req_t* req) {
       // Use the shared decoder so recursive backup can traverse every legal
       // filename, including punctuation and UTF-8 percent sequences.
       dirPath = urlDecode(String(pathValue));
-      DEBUG_HTTPF("[files] Listing directory: %s", dirPath.c_str());
+      DEBUG_HTTPF("[files] Listing directory: %s", logSafeField(dirPath, 128).c_str());
     }
   }
   if (isAdminOnlyPath(dirPath) && !isAdminUser(ctx.user)) {
@@ -4333,9 +4424,27 @@ esp_err_t handleFilesStats(httpd_req_t* req) {
   char query[256];
   if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
     char pathVal[128];
-    if (httpd_query_key_value(query, "path", pathVal, sizeof(pathVal)) == ESP_OK) {
+    if (httpd_query_key_value(query, "path", pathVal, sizeof(pathVal)) == ESP_OK && pathVal[0]) {
       statsPath = urlDecode(String(pathVal));
     }
+  }
+  // Gate the spelling VFS acts on, as handleFileUpload does, so "//system"
+  // or "system" cannot step around the rule lookup.
+  {
+    String normalizedPath;
+    if (!normalizeFsPath(statsPath, normalizedPath)) {
+      httpd_resp_set_status(req, "400 Bad Request");
+      sendJsonResponse(req, "{\"success\":false, \"error\":\"Invalid path\"}");
+      return ESP_OK;
+    }
+    statsPath = normalizedPath;
+  }
+  // Same gate as the sibling file handlers (ARTEX 4114): a user asks nothing
+  // about an admin-only folder, even whole-tier figures.
+  if (isAdminOnlyPath(statsPath) && !isAdminUser(ctx.user)) {
+    httpd_resp_set_status(req, "403 Forbidden");
+    sendJsonResponse(req, "{\"success\":false, \"error\":\"Admin required\"}");
+    return ESP_OK;
   }
 
   char json[160];
@@ -4533,6 +4642,7 @@ esp_err_t handleFileView(httpd_req_t* req) {
     }
   }
   path = decoded;
+  const String pathLog = logSafeField(path, 128);
 
   // Use the same decoded extension as the image MIME branch below. Install the
   // policy before opening a file or choosing any raw/pretty streaming branch.
@@ -4550,9 +4660,9 @@ esp_err_t handleFileView(httpd_req_t* req) {
     return ESP_OK;
   }
 
-  BROADCAST_PRINTF("[files] Viewing file: %s", path.c_str());
+  BROADCAST_PRINTF("[files] Viewing file: %s", pathLog.c_str());
 
-  DEBUG_STORAGEF("[handleFileView] File='%s' decoded='%s' heap=%u", name, path.c_str(), (unsigned)ESP.getFreeHeap());
+  DEBUG_STORAGEF("[handleFileView] File='%s' decoded='%s' heap=%u", LogSafeText(name).c_str(), pathLog.c_str(), (unsigned)ESP.getFreeHeap());
 
   // View mode. "raw" means "the bytes, unstyled" and applies to every text
   // type, not just JSON: the battery and logging pages fetch this endpoint
@@ -4675,7 +4785,7 @@ esp_err_t handleFileView(httpd_req_t* req) {
 
   // Default: non-JSON simple read-then-send
   uint32_t tVStart = millis();
-  DEBUG_STORAGEF("[handleFileView] Non-JSON path=%s, heap=%u", path.c_str(), (unsigned)ESP.getFreeHeap());
+  DEBUG_STORAGEF("[handleFileView] Non-JSON path=%s, heap=%u", pathLog.c_str(), (unsigned)ESP.getFreeHeap());
 
   // The filesystem lock covers the lookup and open only. Every later read
   // takes it again for just that read (streamFileChunks, or the scoped
@@ -4691,7 +4801,7 @@ esp_err_t handleFileView(httpd_req_t* req) {
     // sensitive-extension / role-based checks as openGuarded below.
     exists = VFS::existsGuarded(path, ctx);
     if (exists) {
-      DEBUG_STORAGEF("[handleFileView] File exists, opening: %s (heap=%u)", path.c_str(), (unsigned)ESP.getFreeHeap());
+      DEBUG_STORAGEF("[handleFileView] File exists, opening: %s (heap=%u)", pathLog.c_str(), (unsigned)ESP.getFreeHeap());
       file = VFS::openGuarded(path, "r", ctx);
       if (file) fileSize = file.size();
     }
@@ -4700,13 +4810,13 @@ esp_err_t handleFileView(httpd_req_t* req) {
   // transfer: a stalled client must not keep the sensors idle.
   pollResume();
   if (!exists) {
-    DEBUG_STORAGEF("[handleFileView] ERROR: File does not exist or access denied: %s", path.c_str());
+    DEBUG_STORAGEF("[handleFileView] ERROR: File does not exist or access denied: %s", pathLog.c_str());
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_send(req, "File not found", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
   }
   if (!file) {
-    ERROR_STORAGEF("Failed to open file: %s", path.c_str());
+    ERROR_STORAGEF("Failed to open file: %s", pathLog.c_str());
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_send(req, "Failed to open file", HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
@@ -5120,16 +5230,16 @@ esp_err_t handleAdminPending(httpd_req_t* req) {
   response["success"] = true;
   JsonArray pendingArray = response["pending"].to<JsonArray>();
 
-  // Phase 3: caller is verified-admin (line 4542), so admin's ctx grants
-  // PERM_READ on pending_users.json per the rule table. Use the guarded
-  // API with the caller's identity rather than systemAuth so the [PERM]
-  // log shows which admin actually viewed the list.
+  // The file holds password hashes, which an admin below super may not read
+  // (path rules); the caller is checked as an admin above and the reply leaves
+  // the hashes out, so the read runs as the system.
   {
     // Held from the open to the close, so the parse reads one whole file and
     // not one that an approve or deny is replacing.
     FsLockGuard fsGuard("admin.pending");
-    if (VFS::existsGuarded(HW1_PENDING_USERS_JSON_PATH, ctx)) {
-      File file = VFS::openGuarded(HW1_PENDING_USERS_JSON_PATH, "r", ctx);
+    const AuthContext pendingAuth = VFS::systemAuth(VFS::Scopes::USERS, "admin.pending");
+    if (VFS::existsGuarded(HW1_PENDING_USERS_JSON_PATH, pendingAuth)) {
+      File file = VFS::openGuarded(HW1_PENDING_USERS_JSON_PATH, "r", pendingAuth);
       if (file) {
         PSRAM_JSON_DOC(doc);
         DeserializationError err = deserializeJson(doc, file);
@@ -5387,6 +5497,32 @@ static bool cliBatchCommandEquals(JsonVariantConst value,
   return command.equalsIgnoreCase(expected);
 }
 
+// A batch runs on the one httpd task and holds cmd_exec, so it starts no new
+// command once this much time has passed.
+static constexpr uint32_t kCliBatchBudgetMs = 60000;
+
+// kCliBatchMaxCommands and CliBatchBodyReader (WebServer_Utils.h) are shared
+// with /api/bond/cli/batch.
+static_assert(static_cast<size_t>(SYSEVT_COUNT) + 2 <= kCliBatchMaxCommands,
+              "a whole event-kind policy save must fit in one batch");
+
+static bool cliBatchCommandIsWait(JsonVariantConst value) {
+  String command = value.as<String>();
+  command.trim();
+  if (command.length() < 4 || !command.substring(0, 4).equalsIgnoreCase("wait")) {
+    return false;
+  }
+  return command.length() == 4 || isspace((unsigned char)command[4]);
+}
+
+// The executor's own limit, checked up front so no command of an over-long
+// batch runs.
+static bool cliBatchCommandTooLong(JsonVariantConst value) {
+  String command = value.as<String>();
+  command.trim();
+  return command.length() > CMD_INPUT_MAX;
+}
+
 static bool settingsSaveOutputConfirmed(const String& output) {
   // executeCommand() status-stamps successful human-facing results after the
   // handler returns. Accept the raw forms too, for the early/direct and test paths,
@@ -5467,18 +5603,49 @@ esp_err_t handleCliBatch(httpd_req_t* req) {
   if (!body.ok()) return webSendBodyReadError(req, body.status, /*json=*/true);
 
   PSRAM_JSON_DOC(doc);
-  DeserializationError jerr = deserializeJson(doc, body.c_str(), body.len);
-  if (jerr || !doc["commands"].is<JsonArray>()) {
+  CliBatchBodyReader bodyReader{body.c_str(), body.len, 0};
+  DeserializationError jerr = deserializeJson(doc, bodyReader);
+  if (jerr || bodyReader.trailingData() || !doc["commands"].is<JsonArray>()) {
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, "{\"error\":\"Expected {\\\"commands\\\":[...]} JSON body\"}");
     return ESP_OK;
   }
 
   JsonArray commands = doc["commands"].as<JsonArray>();
+  // Both limits refuse the whole batch before any command runs.
+  if (commands.size() > kCliBatchMaxCommands) {
+    char reply[80];
+    snprintf(reply, sizeof(reply), "{\"error\":\"a batch holds at most %u commands\"}",
+             static_cast<unsigned>(kCliBatchMaxCommands));
+    httpd_resp_set_status(req, "400 Bad Request");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, reply);
+    return ESP_OK;
+  }
   bool containsBeginWrite = false;
+  bool containsWait = false;
+  bool containsTooLong = false;
   for (JsonVariantConst value : commands) {
     containsBeginWrite =
         containsBeginWrite || cliBatchCommandEquals(value, "beginwrite");
+    containsWait = containsWait || cliBatchCommandIsWait(value);
+    containsTooLong = containsTooLong || cliBatchCommandTooLong(value);
+  }
+  if (containsTooLong) {
+    char reply[80];
+    snprintf(reply, sizeof(reply), "{\"error\":\"a command is longer than %u bytes\"}",
+             static_cast<unsigned>(CMD_INPUT_MAX));
+    httpd_resp_set_status(req, "400 Bad Request");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, reply);
+    return ESP_OK;
+  }
+  // `wait` only holds the web server and cmd_exec; /api/cli can still run it.
+  if (containsWait) {
+    httpd_resp_set_status(req, "400 Bad Request");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"error\":\"wait is not allowed in a batch\"}");
+    return ESP_OK;
   }
   const bool wrappedSettingsBatch =
       commands.size() >= 2 &&
@@ -5558,14 +5725,29 @@ esp_err_t handleCliBatch(httpd_req_t* req) {
   bool resultsBuffered =
       !results.isNull() && !failed.isNull() && !respDoc.overflowed();
   bool batchCommandsCompleted = true;
+  bool batchBudgetReached = false;
   bool terminalSettingsSaveConfirmed = false;
   bool batchSessionStillLive =
       !ctx.sid.length() ||
       transportSessionEpochIsLive(SOURCE_WEB, batchSessionEpoch);
 
   int count = 0;
+  // The budget starts once the first command is done, so time spent queued
+  // behind other work on cmd_exec does not count against a page's batch.
+  uint32_t batchStartMs = 0;
   for (JsonVariant v : doc["commands"].as<JsonArray>()) {
     if (!batchSessionStillLive) break;
+    if (count == 1 && batchStartMs == 0) batchStartMs = millis() | 1u;
+    if (count > 1 && millis() - batchStartMs > kCliBatchBudgetMs) {
+      batchCommandsCompleted = false;
+      batchBudgetReached = true;
+      if (resultsBuffered &&
+          (!results.add("Error: batch time limit reached; the remaining commands were not run") ||
+           !failed.add(static_cast<uint32_t>(results.size() - 1)))) {
+        resultsBuffered = false;
+      }
+      break;
+    }
     String cmd = v.as<String>();
     cmd.trim();
     if (cmd.length() == 0) {
@@ -5616,7 +5798,7 @@ esp_err_t handleCliBatch(httpd_req_t* req) {
     }
     String redacted = redactWebCommandResult(out);
     if (!cliModeOwnedBySession(ctx.transport, batchSessionEpoch)) {
-      broadcastOutput(redacted, uc.ctx);
+      broadcastOutput(webSharedCommandResult(redacted, ctx), uc.ctx);
     }
     // Preserve private STT only for this live cookie-session response; shared
     // broadcasts above keep the constant redaction. Other output retains the
@@ -5684,6 +5866,8 @@ esp_err_t handleCliBatch(httpd_req_t* req) {
     // fallback may still complete, but the client must not be told durability
     // is confirmed while finalization is pending.
     respDoc["error"] = "settings_batch_finalize_pending";
+  } else if (batchBudgetReached) {
+    respDoc["error"] = "batch_time_limit";
   } else if (!batchCommandsCompleted) {
     // Preserve the established endpoint contract: an executor-completed
     // command-level error stays in its result slot while top-level `ok`
@@ -5711,11 +5895,137 @@ esp_err_t handleCliBatch(httpd_req_t* req) {
   return ESP_OK;
 }
 
-// Cert data must persist for lifetime of HTTPS server
+// httpd_ssl_start copies both PEMs (IDF 5.5.5), so the key is wiped as soon as
+// the server is up; the cert is kept for the expiry check.
 #if ENABLE_HTTPS
 static String sHttpsCertData;
 static String sHttpsKeyData;
 #endif
+
+// Why the last startHttpServer() left the server off (a string literal), or
+// null. openhttp reads it for its reply.
+static const char* sWebStartFailure = nullptr;
+const char* webServerStartFailure() { return sWebStartFailure; }
+
+#if ENABLE_HTTPS
+// HTTPS is on but cannot start: the server stays off (owner decision, ARTEX
+// #16: no silent plain-HTTP fallback). Say so everywhere a user might look,
+// with the fix that works without the web UI.
+static void webHttpsStartFailed(const char* why, const char* code) {
+  sWebStartFailure = why;
+  logSystemEvent("HTTP", "HTTPS start failed (%s); web server left off", why);
+  BROADCAST_PRINTF("Error: HTTPS is on but could not start (%s). The web UI is OFF. "
+                   "Fix over serial or the OLED: 'certgen' then 'openhttp', "
+                   "or 'httpsenabled 0' then 'openhttp' (or reboot).", why);
+#if ENABLE_OLED_DISPLAY
+  oledToastShow("Web UI off: HTTPS failed. Run certgen + openhttp, or httpsenabled 0",
+                15000, OledUiIcon::ERROR);
+#endif
+  // Its own kind: http_server_stopped would fire automations for a server
+  // that never started, on every WiFi join that retries it.
+  systemEventPost(SYSEVT_HTTPS_START_FAILED, "https", code);
+}
+
+// --- Port 80 while HTTPS runs: redirect only --------------------------------
+// A second, minimal httpd that answers every request with 308 to the same path
+// on https://. It serves nothing else, starts only after the HTTPS server is up
+// and stops with it (httpServerStopFinish).
+static httpd_handle_t sHttpsRedirectServer = nullptr;
+static char* sHttpsRedirectLocation = nullptr;  // only the redirect task writes it
+// "https://" + host + URI (CONFIG_HTTPD_MAX_URI_LEN) + NUL.
+static constexpr size_t kHttpsRedirectHostMax = 128;
+static constexpr size_t kHttpsRedirectLocationSize = 8 + kHttpsRedirectHostMax + CONFIG_HTTPD_MAX_URI_LEN + 1;
+
+static esp_err_t handleHttpsRedirect(httpd_req_t* req) {
+  char host[kHttpsRedirectHostMax];
+  host[0] = '\0';
+  const size_t hostLen = httpd_req_get_hdr_value_len(req, "Host");
+  if (hostLen > 0 && hostLen < sizeof(host) &&
+      httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) == ESP_OK) {
+    // A host name or IP only: anything else falls back to the device IP, so
+    // the Location header carries nothing the client did not need.
+    for (const char* c = host; *c; ++c) {
+      if (!isalnum((unsigned char)*c) && !strchr(".-:[]", *c)) { host[0] = '\0'; break; }
+    }
+    // Drop a ":80" style port; HTTPS is on the default port 443.
+    char* bracket = strchr(host, ']');
+    char* colon = strchr(bracket ? bracket : host, ':');
+    if (colon && (bracket || !strchr(colon + 1, ':'))) *colon = '\0';
+  } else {
+    host[0] = '\0';
+  }
+  if (!host[0]) snprintf(host, sizeof(host), "%s", netLocalIpText().c_str());
+  const char* path = (req->uri[0] == '/') ? req->uri : "/";
+  snprintf(sHttpsRedirectLocation, kHttpsRedirectLocationSize, "https://%s%s", host, path);
+  httpd_resp_set_status(req, "308 Permanent Redirect");
+  httpd_resp_set_hdr(req, "Location", sHttpsRedirectLocation);
+  // Not cached: after 'httpsenabled 0' port 80 serves the UI again.
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_set_hdr(req, "Connection", "close");
+  return httpd_resp_send(req, nullptr, 0);
+}
+
+static void httpsRedirectStart() {
+  if (sHttpsRedirectServer) return;
+  if (!sHttpsRedirectLocation) {
+    sHttpsRedirectLocation = (char*)ps_alloc(kHttpsRedirectLocationSize, AllocPref::PreferPsram,
+                                             "https.redirect.loc");
+  }
+  if (!sHttpsRedirectLocation) {
+    WARN_WEBF("Port 80 redirect not started: %u-byte buffer allocation failed",
+              (unsigned)kHttpsRedirectLocationSize);
+    return;
+  }
+  httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+  cfg.server_port = 80;
+  // The HTTPS server's control socket is on ESP_HTTPD_DEF_CTRL_PORT + 1
+  // (HTTPD_SSL_CONFIG_DEFAULT), so this one keeps the plain default; sharing
+  // a port made this start fail (seen on a XIAO S3, 2026-12-15).
+  cfg.ctrl_port = ESP_HTTPD_DEF_CTRL_PORT;
+  cfg.max_uri_handlers = 6;  // one wildcard URI per method below
+  // One client socket (+3 internal): the 308 answer is immediate, and an LRU
+  // purge only ends a connection that already has its answer.
+  cfg.max_open_sockets = 1;
+  cfg.lru_purge_enable = true;
+  cfg.stack_size = 4096;
+  cfg.core_id = PRO_CORE;
+  cfg.task_priority = TASK_PRIORITY_NORMAL;
+  cfg.recv_wait_timeout = 5;
+  cfg.send_wait_timeout = 5;
+  cfg.uri_match_fn = httpd_uri_match_wildcard;
+  if (httpd_start(&sHttpsRedirectServer, &cfg) != ESP_OK) {
+    sHttpsRedirectServer = nullptr;
+    broadcastOutput("WARNING: port 80 redirect to HTTPS did not start (HTTPS on 443 still runs)");
+    return;
+  }
+  // Per method rather than HTTP_ANY, whose INT_MAX does not fit the C++ enum.
+  static const httpd_method_t kRedirectMethods[] = {HTTP_GET, HTTP_HEAD, HTTP_POST,
+                                                    HTTP_PUT, HTTP_DELETE, HTTP_OPTIONS};
+  for (const httpd_method_t method : kRedirectMethods) {
+    // httpd_register_uri_handler copies the entry.
+    const httpd_uri_t redirect = {.uri = "/*", .method = method,
+                                  .handler = handleHttpsRedirect, .user_ctx = NULL};
+    httpd_register_uri_handler(sHttpsRedirectServer, &redirect);
+  }
+  broadcastOutput("Port 80 redirects to HTTPS");
+}
+
+// The redirect handler never waits on cmd_exec, so this stop cannot deadlock.
+static void httpsRedirectStop() {
+  if (sHttpsRedirectServer) {
+    httpd_stop(sHttpsRedirectServer);
+    sHttpsRedirectServer = nullptr;
+  }
+}
+#endif
+
+bool webHttpsRedirectRunning() {
+#if ENABLE_HTTPS
+  return sHttpsRedirectServer != nullptr;
+#else
+  return false;
+#endif
+}
 
 static bool ensureWebRuntimeBuffers() {
   if (!gJsonResponseMutex) {
@@ -5749,6 +6059,10 @@ static bool ensureWebRuntimeBuffers() {
 }
 
 void startHttpServer() {
+  // First, so an earlier HTTPS reason is not reported for a later
+  // out-of-memory failure below.
+  sWebStartFailure = nullptr;
+
   // Claim the large shared response buffer only when the server is requested.
   // Compiled-but-disabled HTTP builds therefore keep the 64 KB available.
   if (!ensureWebRuntimeBuffers()) {
@@ -5759,8 +6073,32 @@ void startHttpServer() {
   loadIpBans();
 
 #if ENABLE_HTTPS
-  // Try HTTPS if enabled at runtime and certs are present
-  if (gSettings.httpsEnabled && filesystemReady) {
+  // httpsEnabled means HTTPS or nothing: a start failure leaves the web server
+  // off (webHttpsStartFailed) instead of serving the same UI in plain text.
+  if (gSettings.httpsEnabled) {
+    if (!filesystemReady) {
+      webHttpsStartFailed("filesystem not ready, no certificate readable", "no_filesystem");
+      return;
+    }
+    // A cross-device restore keeps httpsEnabled but not the certificate.
+    // Generate one only when both files are missing, never over a pair that
+    // failed to read.
+    bool certFilesPresent = false;
+    {
+      const AuthContext certAuth = VFS::systemAuth(VFS::Scopes::CERTS, "web.https.cert.check");
+      if (!VFS::existsGuarded(kHttpsCertPath, certAuth) &&
+          !VFS::existsGuarded(kHttpsKeyPath, certAuth)) {
+        broadcastOutput("HTTPS enabled but no certificate: generating one");
+        const char* genReply = cmd_certgen(String());
+        if (genReply && strncmp(genReply, "Error", 5) == 0) broadcastOutput(genReply);
+      }
+      certFilesPresent = VFS::existsGuarded(kHttpsCertPath, certAuth) &&
+                         VFS::existsGuarded(kHttpsKeyPath, certAuth);
+    }
+    if (!certFilesPresent) {
+      webHttpsStartFailed("certificate or key missing", "cert_missing");
+      return;
+    }
     const bool certsOk = webLoadHttpsCertPair(sHttpsCertData, sHttpsKeyData, "web.https.cert.load");
 
     if (certsOk) {
@@ -5788,8 +6126,8 @@ void startHttpServer() {
       // (lru_purge closes a not-yet-serviced connection => the browser sees a
       // reset, mbedtls -0x0050). Requires CONFIG_LWIP_MAX_SOCKETS >= 11
       // (esp_http_server needs max_open_sockets + 3 for listener + 2 control
-      // sockets); we set LWIP_MAX_SOCKETS=16 in sdkconfig.defaults. Raising this
-      // without the LWIP bump makes httpd_ssl_start fail and fall back to HTTP.
+      // sockets); sdkconfig.defaults sets 20 (port 80 redirect + clients). Raising this
+      // without the LWIP bump makes httpd_ssl_start fail (web server left off).
       sslConfig.httpd.max_open_sockets = 8;
       // Enable TLS session tickets (RFC 5077): browser reconnects then resume
       // with a 1-RTT abbreviated handshake instead of a full ~250 ms software
@@ -5806,6 +6144,7 @@ void startHttpServer() {
       sslConfig.port_secure = 443;
 
       if (httpd_ssl_start(&server, &sslConfig) == ESP_OK) {
+        secureClearString(sHttpsKeyData);  // the server holds its own copy
         gServerIsHttps = true;
         broadcastOutput("HTTPS server started on port 443");
 
@@ -5836,20 +6175,18 @@ void startHttpServer() {
         }
 
         goto register_handlers;
-      } else {
-        logSystemEvent("HTTP", "HTTPS requested but falling back to plain HTTP (ssl_start failed)");
-        broadcastOutput("WARNING: HTTPS failed to start, falling back to HTTP");
-        sHttpsCertData = "";
-        sHttpsKeyData = "";
       }
-    } else {
-      logSystemEvent("HTTP", "HTTPS requested but falling back to plain HTTP (certs missing)");
-      broadcastOutput("WARNING: HTTPS enabled but certs not found, falling back to HTTP");
+      sHttpsCertData = "";
+      secureClearString(sHttpsKeyData);
+      webHttpsStartFailed("TLS server did not start", "ssl_start_failed");
+      return;
     }
+    webHttpsStartFailed("certificate unreadable or key does not match it", "cert_mismatch");
+    return;
   }
 #endif
 
-  // Plain HTTP fallback (or HTTPS not enabled)
+  // Plain HTTP (httpsEnabled off, or HTTPS not in this build)
   {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     // See HTTPS path comment above — keep both servers at the same budget.
@@ -5859,9 +6196,9 @@ void startHttpServer() {
     // ESP-IDF docs imply. The historical "11059 ≈ 11KB" comment was
     // wrong: 11059 words = 44 KB.
     //
-    // This is the HTTP-ONLY fallback path — only reached when no
-    // HTTPS certs are present (or HTTPS init failed). Plain HTTP
-    // doesn't pay the mbedtls handshake cost, so we can be tighter
+    // This is the plain HTTP path — only reached when httpsEnabled is
+    // off (an HTTPS start failure leaves the server off instead). Plain
+    // HTTP doesn't pay the mbedtls handshake cost, so we can be tighter
     // here than the HTTPS path above.
     //
     // Measured peak under live HTTP load (login + JSON APIs + settings
@@ -6071,10 +6408,13 @@ register_handlers:
   // the stopped server remains permanently fenced out.
   webRepublishLiveSessionEpochs();
   
+#if ENABLE_HTTPS
+  if (gServerIsHttps) httpsRedirectStart();
+#endif
+
   broadcastOutput(gServerIsHttps ? "HTTPS server started" : "HTTP server started");
-  // Positive counterpart to the HTTPS-fallback / start-failed events above:
-  // records the security posture the server ACTUALLY came up with, so a silent
-  // HTTPS->HTTP downgrade is visible as EVENT log context, not just its warning.
+  // Positive counterpart to the start-failed events above: records the
+  // security posture the server ACTUALLY came up with.
   logSystemEvent("HTTP", "web server started (%s on port %d)",
                  gServerIsHttps ? "HTTPS" : "plain HTTP", gServerIsHttps ? 443 : 80);
   systemEventPost(SYSEVT_HTTP_SERVER_STARTED, gServerIsHttps ? "https" : "http",

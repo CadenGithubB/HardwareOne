@@ -1534,9 +1534,14 @@ void espnowSerializeMeshPeerMeta(JsonObject o, const MeshPeerMeta& m);
 // came), or NoSession — refused before any frame, with the handshake kicked,
 // unless the encrypted session with the peer is ACTIVE (a file cannot be
 // carried across a handshake). `kind` is kEspNowFileKindFile or
-// kEspNowFileKindBond.
+// kEspNowFileKindBond. `recvUser`/`recvPassword`: an account on the RECEIVING
+// device, for a push the receiver did not ask for (FILE_START carries it; the
+// receiver answers busy while it checks it, and the start is sent again for up
+// to 15 s). Without one, an ordinary file is taken only from the bond partner
+// or when the receiver asked for it (espnowfetch).
 FileSendOutcome sendFileToMacResult(const uint8_t* mac, const String& localPath,
-                                    uint8_t kind = kEspNowFileKindFile);
+                                    uint8_t kind = kEspNowFileKindFile,
+                                    const char* recvUser = nullptr, const char* recvPassword = nullptr);
 // Same send; true only for FileSendResult::Stored.
 bool sendFileToMac(const uint8_t* mac, const String& localPath, uint8_t kind = kEspNowFileKindFile);
 // One word for a send's result ("stored", "failed", "no session", "unknown").
@@ -1671,8 +1676,9 @@ inline bool resolveDeviceNameOrMac(const String& nameOrMac, uint8_t* outMac) {
   return false;
 }
 inline FileSendOutcome sendFileToMacResult(const uint8_t* mac, const String& localPath,
-                                           uint8_t kind = kEspNowFileKindFile) {
-  (void)mac; (void)localPath; (void)kind;
+                                           uint8_t kind = kEspNowFileKindFile,
+                                           const char* recvUser = nullptr, const char* recvPassword = nullptr) {
+  (void)mac; (void)localPath; (void)kind; (void)recvUser; (void)recvPassword;
   return FileSendOutcome{FileSendResult::Failed, 3 /* unsupported */, 0, "ESP-NOW is not in this build"};
 }
 inline bool sendFileToMac(const uint8_t* mac, const String& localPath, uint8_t kind = kEspNowFileKindFile) {

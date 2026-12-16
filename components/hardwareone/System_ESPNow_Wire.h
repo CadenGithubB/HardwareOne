@@ -1367,8 +1367,10 @@ static_assert(sizeof(V4PayloadSessionRekey) <= ESPNOW_V4_MAX_PAYLOAD,
 // `transferId` (random, nonzero) in the payload of every one of them.
 //
 //   sender                                     receiver
-//     FILE_START {transferId, size, name}  ->  slot or ACK(status): no slot,
-//                                              too large (name over 96), ...
+//     FILE_START {transferId, size, name,  ->  slot or ACK(status): no slot,
+//                 [login]}                     too large (name over 96),
+//                                              refused (no or a wrong login),
+//                                              busy (login being checked), ...
 //     FILE_DATA {transferId, chunkIndex} x N   (direct: no ACK_REQ, paced;
 //                                              routed: ACK_REQ, stop-and-wait)
 //                                          <-  FILE_CANCEL {transferId, why}
@@ -1391,7 +1393,9 @@ enum V4FileKind : uint8_t {
 // The longest name FILE_START carries (F7): longer is answered kTooLarge, never cut.
 #define ESPNOW_V4_FILE_NAME_MAX 96
 
-// The name's bytes follow the header (nameLen of them, no terminator).
+// The name's bytes follow the header (nameLen of them, no terminator), then,
+// for a push, the receiver's login as one credential block to the end of the
+// payload (System_ESPNow_CredentialCore.h).
 // Fixed header: cannot grow (see the frame rules at the top of this file).
 struct __attribute__((packed)) V4PayloadFileStart {
   uint32_t transferId;    // 0  random, nonzero: names the transfer in every frame

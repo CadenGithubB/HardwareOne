@@ -69,30 +69,53 @@ here so you can choose a deployment with them in mind.
 
 - The web UI is served over plain **HTTP by default**. Over HTTP, logins and session cookies can be
   read by anyone who can see the traffic on your network.
-- HTTPS exists only in builds compiled with `ENABLE_HTTPS=1`, where it is a setting
-  (`httpsenabled`, off by default, needs certificates and a reboot). It is **compiled out** of the
-  `p4x_eye` board profile and of every deployment (`headless`, `pocket_assistant`, `handheld`).
-  Those builds serve the web UI over HTTP only and cannot be switched to HTTPS.
+- HTTPS is compiled into the board profiles but is a setting, **off by default**: `httpsenabled 1`
+  turns it on at the next web server start, and a self-signed certificate is made if none exists.
+  With HTTPS on, port 80 only redirects to `https://`, and if HTTPS cannot start the web UI stays
+  off (serial and the OLED say why) instead of falling back to plain HTTP. HTTPS is **compiled out**
+  of `feather_esp32_v2` (no IRAM room) and of every deployment (`headless`, `pocket_assistant`,
+  `handheld`), which serve HTTP only.
+- The certificate is self-signed, so browsers warn once and do not keep the HSTS header for an IP
+  address; the port-80 redirect is what moves them to HTTPS.
+- The first-boot **Import from Backup** upload is plain HTTP unless HTTPS was already set up. Anyone
+  on the network path can read it (account password hashes, settings, the device fingerprint) or
+  change it on the way. Do the import on a trusted network.
+- The Migration Tool saves backups encrypted with a passphrase you choose (PBKDF2-SHA256, AES-256-GCM),
+  so a copied `.hwbackup` file is useless without it. The bundle still crosses the network as the
+  device sends it. A backup holds the accounts and keys as they were when it was made, and restoring
+  it brings them back. After changing passwords because of a suspected leak, delete older backups and take a new one.
+- Outbound TLS (the LLM gateway, the phone pipe and MQTT) offers only forward-secret AES-GCM suites
+  and checks certificate dates once the clock is confirmed. Until a time source sets the clock the
+  dates are skipped (the chain and host name are still checked), so a dark-booted device can still
+  connect.
+- Host names ending in `.local` (an NTP server or agent URL) are resolved by multicast DNS, which any
+  device on the network can answer. Use an IP address, or HTTPS with a CA, for hosts that matter.
+- ESP-NOW pairing beacons, pair requests, route adverts and heartbeats sent before a session is up are
+  signed with the mesh key but not encrypted: anyone nearby can read the device name, role, uptime
+  and free heap in them. Traffic between two devices with an active session is encrypted.
 
 ### Credentials at rest and physical access
 
-- **Flash encryption is enabled only on the `feathers3_fe` profile**, and only in a limited form.
-  Every other board profile (FeatherS3, XIAO ESP32-S3, Feather ESP32 V2, QT Py ESP32, ESP32-P4X-EYE,
-  Waveshare ESP32-P4) and every deployment builds with flash and NVS encryption off.
-- `feathers3_fe` is **experimental**, and its first boot on a chip **burns eFuses and encrypts the
-  flash in place, irreversibly**. It uses Development-mode flash encryption without secure boot.
+- **Flash encryption is off by default.** It is on in the `feathers3_fe` profile, and an ordinary
+  ESP32-S3 or classic ESP32 board build can opt in with `tools/build_board.sh <board> --encrypted`
+  (docs/BOARD_SWITCHING.md); both use the same limited form described below. Every other build
+  has flash and NVS encryption off and prints a configure warning saying so. The P4 boards,
+  recovery-OTA layouts other than `feathers3_fe`, and the deployments have no encrypted option.
+- `feathers3_fe` and `--encrypted` builds are **experimental**, and their first boot on a chip
+  **burns eFuses and encrypts the flash in place, irreversibly**. They use Development-mode flash
+  encryption without secure boot.
   That stops a plain read-out of the flash, but the USB download mode stays open, so someone holding
   the board can flash their own code and use it to read the decrypted credentials. It does not
   protect a lost or stolen device.
 - On the other boards, **anyone holding the device can read its stored credentials** by reading the
   flash over USB. `settings.json` is encrypted with a key derived from the chip's eFuse MAC and the
-  flash chip's unique ID, and both can be read from the board itself. That ties the file to one
+  flash chip's unique ID (or, on a board whose flash ID cannot be read, a random key kept in NVS;
+  never from the MAC alone), and both can be read from the board itself. That ties the file to one
   device; it does not protect it against someone holding the board.
-- On the native-Wi-Fi boards (ESP32-S3 and classic ESP32: FeatherS3, XIAO ESP32-S3, Feather ESP32
-  V2, QT Py ESP32), the **Wi-Fi driver also stores the network passphrase in plaintext** in the
-  `nvs` partition. Arduino's Wi-Fi layer runs with persistent storage on, and the firmware does not
-  turn it off. On the ESP32-P4 boards Wi-Fi runs on the ESP32-C6 through ESP-Hosted, and the host
-  side keeps Wi-Fi configuration in RAM only; the C6 side has not yet been checked with a flash
+- The Wi-Fi driver keeps its configuration in RAM only (`CONFIG_ESP_WIFI_NVS_ENABLED=n`), so it
+  does not write the network passphrase to the `nvs` partition. A board that ran older firmware
+  keeps any old driver entries until `factoryreset all` or a flash erase. On the ESP32-P4 boards
+  Wi-Fi runs on the ESP32-C6 through ESP-Hosted; the C6 side has not yet been checked with a flash
   dump.
 - On every profile, `feathers3_fe` included, treat a lost or stolen device as a disclosed Wi-Fi
   passphrase and disclosed account passwords: change them.
@@ -127,8 +150,7 @@ here so you can choose a deployment with them in mind.
 - **A command envelope carries the account password.** Commands sent to `<base>/command` are
   `{"user":…,"pass":…,"cmd":…}`, so anyone who can read that topic on the broker, or the traffic to
   it, has the password and can run whatever that account may run. Protect it with TLS to the broker
-  (`mqtttlsmode 2` with the broker's CA in `mqttcacertpath`; mode 1 encrypts but does not check
-  the broker's certificate) and broker access rules that let only trusted clients publish to
+  (`mqtttlsmode 2` with the broker's CA in `mqttcacertpath`; without a CA, MQTT does not connect) and broker access rules that let only trusted clients publish to
   `<base>/command` or read it.
 - **A captured envelope can be sent again**, and the device does not check for that (no nonce or
   time window): whoever holds the envelope already holds the password, so a replay check would
@@ -157,7 +179,11 @@ here so you can choose a deployment with them in mind.
   when no address is saved.** After pairing, reconnection accepts only the saved address of each
   temple. When a side has no saved address, it is found by its advertised name pattern. A nearby
   device that copies a saved address, or that advertises a matching name before the address is
-  saved, could be accepted as the glasses or ring. This has not been demonstrated on hardware.
+  saved, could be accepted as the glasses or ring. The glasses session handshake carries no secret,
+  so such a device, in range while the real glasses are off or away, would be treated as the
+  glasses: it could drive the glasses menu as the account that paired them (the Users, Settings and
+  Files pages, terminal permission answers, QuickNotes). This is an accepted limit for now; it has
+  not been demonstrated on hardware.
 
 If you need more than this (an untrusted network, untrusted people within Bluetooth range), use a
 build that includes HTTPS and turn it on (where HTTPS is compiled out, the web UI stays plain HTTP),

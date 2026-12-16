@@ -63,19 +63,22 @@ def parse_http(raw: bytes) -> RecoveryResponse:
 
 
 class RecoveryClient:
+    """Talks to the updater with its HTTP password (setpin / otapin's second
+    value), never the recovery Wi-Fi password, which is a different secret."""
+
     def __init__(
         self,
         transport: ByteTransport,
-        credential: str,
+        http_password: str,
         *,
         host: str = "192.168.77.1",
         port: int = 80,
         timeout: float = 45.0,
     ):
-        if not credential:
-            raise ValueError("recovery credential is empty")
+        if not http_password:
+            raise ValueError("recovery HTTP password is empty")
         self.transport = transport
-        self.credential = credential
+        self.http_password = http_password
         self.host = host
         self.port = port
         self.timeout = timeout
@@ -92,7 +95,7 @@ class RecoveryClient:
         if method not in {"GET", "POST", "PUT"} or not path.startswith("/"):
             raise ValueError("invalid recovery HTTP method/path")
         encoded = base64.b64encode(
-            ("admin:" + self.credential).encode("utf-8")
+            ("admin:" + self.http_password).encode("utf-8")
         ).decode("ascii")
         headers = [
             f"{method} {path} HTTP/1.1",

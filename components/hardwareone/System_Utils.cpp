@@ -49,6 +49,7 @@ bool isEspNowInitialized() { return false; }
 #endif
 #include <esp_log.h>
 #include <esp_timer.h>
+#include "mbedtls/platform_util.h"  // mbedtls_platform_zeroize — ExecReq::line
 #include <time.h>
 #include "System_RamFlush.h"
 #include "System_Utils.h"
@@ -248,21 +249,23 @@ String urlDecode(const String& s) {
 }
 
 String extractFormField(const String& body, const String& key) {
-  String k = key + "=";
-  int pos = 0;
-  while (pos <= (int)body.length()) {
-    int amp = body.indexOf('&', pos);
-    int end = (amp < 0) ? body.length() : amp;
-    String pair = body.substring(pos, end);
-    int eq = pair.indexOf('=');
-    if (eq > 0) {
-      String pk = pair.substring(0, eq);
-      if (pk == key) {
-        return pair.substring(eq + 1);
-      }
+  // Walks the body in place and copies only the matching value, so the
+  // fields passed over (a password among them) leave no freed heap copies.
+  // A pair matches when its text before the first '=' equals key exactly.
+  const size_t n = body.length();
+  const size_t kl = key.length();
+  if (n == 0 || kl == 0 || key.indexOf('=') >= 0) return String("");
+  const char* b = body.c_str();
+  size_t pos = 0;
+  while (pos <= n) {
+    const char* amp = static_cast<const char*>(memchr(b + pos, '&', n - pos));
+    const size_t end = amp ? static_cast<size_t>(amp - b) : n;
+    if (end - pos > kl && b[pos + kl] == '=' &&
+        memcmp(b + pos, key.c_str(), kl) == 0) {
+      return body.substring(pos + kl + 1, end);
     }
-    if (amp < 0) break;
-    pos = amp + 1;
+    if (!amp) break;
+    pos = end + 1;
   }
   return String("");
 }
@@ -560,6 +563,19 @@ static bool commandExecutionLogSuppressed(const char* cmd) {
   return isQuietPollCommand(cmd);
 }
 
+// Ends an audit line that already holds its prefix: the cleaned command, cut
+// with "..." so " -> OK|FAIL" always fits, then the status. A long command
+// used to push the status off the end of the line.
+static void finishAuditLine(char* line, size_t size, const String& cmd,
+                            const char* status) {
+  const size_t used = strlen(line);
+  const size_t tail = 4 + strlen(status);  // " -> " + status
+  if (used + tail >= size) return;
+  logSafeCopy(line + used, size - used - tail, cmd.c_str(), cmd.length());
+  strlcat(line, " -> ", size);
+  strlcat(line, status, size);
+}
+
 static void logCommandExecutionPrepared(const AuthContext& ctx,
                                         const char* originalCmd,
                                         const String& redactedCmd,
@@ -586,8 +602,8 @@ static void logCommandExecutionPrepared(const AuthContext& ctx,
   // Format: [timestamp] user@source cmd -> status. The user name and the
   // command may come from outside, so the user is capped and the line cleaned.
   const LogSafeText user(ctx.user);
-  snprintf(entry, sizeof(entry), "[%lu] %s@%s %s -> %s",
-           ts, user.c_str(), source, redactedCmd.c_str(), status);
+  snprintf(entry, sizeof(entry), "[%lu] %s@%s ", ts, user.c_str(), source);
+  finishAuditLine(entry, sizeof(entry), redactedCmd, status);
   logScrubInPlace(entry, strlen(entry));
   
   // Append to audit log with 500KB cap (rotates automatically); the line is
@@ -603,10 +619,11 @@ static void logCommandExecutionPrepared(const AuthContext& ctx,
   //
   // Console echo mirrors the file: status only — the line stops at OK / FAIL.
   // (Result bodies already went out the caller's own channel; echoing a preview
-  // here was just noise.)
-  char auditLine[384];
-  snprintf(auditLine, sizeof(auditLine), "[CMD] %s@%s: %s -> %s",
-           user.c_str(), source, redactedCmd.c_str(), status);
+  // here was just noise.) Sized to one console message, so the broadcast never
+  // cuts the status off.
+  char auditLine[DEBUG_MSG_SIZE];
+  snprintf(auditLine, sizeof(auditLine), "[CMD] %s@%s: ", user.c_str(), source);
+  finishAuditLine(auditLine, sizeof(auditLine), redactedCmd, status);
   logScrubInPlace(auditLine, strlen(auditLine));
   // Exclude BLE: its notify characteristic is the command *response* channel
   // the app reads JSON replies from. Echoing the audit line onto it would
@@ -866,13 +883,18 @@ namespace {
     { "login ",            MASK_TOKEN_AT_POS,    3, nullptr },  // login <user> <password>
     { "testencryption ",   MASK_AFTER_TOKEN_POS, 1, nullptr },  // testencryption <secret>
     { "testpassword ",     MASK_AFTER_TOKEN_POS, 1, nullptr },  // testpassword <secret>
-    { "otapin ",           MASK_AFTER_TOKEN_POS, 1, nullptr },  // otapin <recovery passphrase>
+    { "otapin ",           MASK_AFTER_TOKEN_POS, 1, nullptr },  // otapin <wifi-password> <http-password>
     { "userrequest ",      MASK_AFTER_TOKEN_POS, 2, nullptr },  // userrequest <name> <pass> ...
     { "espnowremote ",     CALL_HANDLER,         0, &redactPeerCredCmd },  // <target> <user> <pass> <cmd>
     { "espnowroomcmd ",    CALL_HANDLER,         0, &redactPeerCredCmd },  // <room> <user> <pass> <cmd>
     { "espnowtagcmd ",     CALL_HANDLER,         0, &redactPeerCredCmd },  // <tag> <user> <pass> <cmd>
     { "espnowbrowse ",     CALL_HANDLER,         0, &redactPeerCredCmd },  // <target> <user> <pass> [path]
     { "espnowfetch ",      CALL_HANDLER,         0, &redactPeerCredCmd },  // <target> <user> <pass> <path>
+    // Not redactPeerCredCmd: these take no `json` flag, so a device named json
+    // would shift its kept tokens onto the password. The 2-argument form
+    // (<target> "<path>", fetch replies and the bond partner) keeps its path.
+    { "espnowsendfile ",   MASK_AFTER_TOKEN_POS, 3, nullptr },  // <target> <user> <pass> "<path>"
+    { "imagesend ",        MASK_AFTER_TOKEN_POS, 3, nullptr },  // <device> <user> <pass> "<path>"
     { "phone secret ",     MASK_AFTER_TOKEN_POS, 2, nullptr },  // phone secret <passphrase>
     { "phone pair new",    CALL_HANDLER,         0, &redactPhonePairNew },  // its code is shown once, never logged
     { "blesecret ",        MASK_AFTER_TOKEN_POS, 1, nullptr },  // blesecret <passphrase>
@@ -1087,6 +1109,19 @@ static String redactAuditLevel(const String& argsInput,
 String redactCmdForAudit(const String& argsInput) {
   const CommandResolution resolution = resolveCommand(argsInput);
   return redactCmdForAudit(argsInput, resolution);
+}
+
+// True when a redaction rule (login or a kRules row) names this line's
+// command, whether or not this build registers it. A masked form cannot tell
+// a rule's mask from an unknown verb's, so callers that must catch a secret
+// command this build lacks ask this instead.
+bool auditRedactionRuleApplies(const String& line) {
+  const CommandArgs actual(maskMacTokens(line));
+  if (actual.count() > 0 && actual.arg(0).equalsIgnoreCase("login")) return true;
+  for (const RedactRule& r : kRules) {
+    if (redactRuleMatches(actual, r.prefix)) return true;
+  }
+  return false;
 }
 
 // The caller's resolution is for the outermost level only. Each forwarded
@@ -2257,8 +2292,8 @@ const char* cmd_reboot(const String& originalCmd) {
 // command that runs through the same yes/no confirm flow as filedelete and
 // userdelete (Phase 3). What it does:
 //
-//   1. Prompt: lists what is deleted; settings (WiFi, debug flags) are
-//      PRESERVED.
+//   1. Prompt: lists what is deleted; settings and stored keys (WiFi,
+//      HTTPS key, otapin, debug flags) are PRESERVED.
 //   2. If user says yes, under one filesystem lock and as VFS::systemAuth
 //      (admin can't delete /system/* under normal permissions -- only the
 //      internal "system" auth has PERM_DELETE in the path table):
@@ -2621,7 +2656,7 @@ const char* cmd_factoryreset(const String& argsInput) {
     "  - Delete every account's transcripts and notes (/stt/u*, /sd/stt/u*)\n"
     "  - Reboot the device\n"
     "  - First-time setup wizard runs on next boot\n"
-    "Settings (WiFi credentials, debug flags) are PRESERVED;\n"
+    "Settings and stored keys (WiFi credentials, HTTPS key, otapin, debug flags) are PRESERVED;\n"
     "`factoryreset all` on the serial console erases those too.\n"
     "This cannot be undone.";
 
@@ -4506,6 +4541,8 @@ bool executeCommand(AuthContext& ctx, const char* cmd, char* out, size_t outSize
   // which correctly suppresses autolog (non-automation paths).
   // Create command String once — reuse everywhere (avoids 5+ String(cmd) temporaries)
   String command = cmd;
+  // The line may carry a password: wiped on every return path.
+  struct Wipe {String& value;~Wipe(){secureClearString(value);}} commandWipe{command};
   command.trim();
 
   const CommandResolution commandResolution = resolveCommand(command);
@@ -4596,6 +4633,7 @@ bool executeCommand(AuthContext& ctx, const char* cmd, char* out, size_t outSize
   // This works across ALL interfaces (OLED, web, serial, voice)
   bool isRemoteCommand = false;
   String actualCommand;  // populated only on the remote: / @ path below
+  Wipe actualCommandWipe{actualCommand};
 
   if (command.startsWith("remote:") || command.startsWith("remote ")) {
     isRemoteCommand = true;
@@ -4615,7 +4653,7 @@ bool executeCommand(AuthContext& ctx, const char* cmd, char* out, size_t outSize
     // executing X with super privilege for an unprivileged local caller. There
     // is no legitimate nesting (target the final peer directly).
     {
-      String inner = actualCommand; inner.trim();
+      const String& inner = actualCommand;  // already trimmed; no extra copy
       if (inner.startsWith("remote:") || inner.startsWith("remote ") || inner.startsWith("@")) {
         strlcpy(out, "Error: nested remote commands are not allowed.", outSize);
         return false;
@@ -4748,6 +4786,7 @@ bool executeCommand(AuthContext& ctx, const char* cmd, char* out, size_t outSize
   if (found) {
     // Execute handler - pass only args, not full command
     String args;
+    Wipe argsWipe{args};
     if (command.length() > foundLen) {
       args = command.substring(foundLen);
       args.trim();
@@ -4841,6 +4880,10 @@ bool executeCommand(AuthContext& ctx, const char* cmd, char* out, size_t outSize
   }
   DEBUG_CMD_FLOWF("[execCmd] out_len=%zu", strlen(out));
   return registrySuccess;
+}
+
+ExecReq::~ExecReq() {
+  mbedtls_platform_zeroize(line, sizeof(line));
 }
 
 // Queued command execution with deadlock avoidance
@@ -5284,7 +5327,7 @@ const char* cmd_login(const String& originalCmd) {
   }
 
   String username = a.arg(0);
-  String password = a.arg(1);
+  const String& password = a.arg(1);  // no copy: `a` wipes the line
   const AuthContext& caller = currentAuthContext();
   const bool targeted = a.count() == 3;
   CommandSource transport = caller.transport;

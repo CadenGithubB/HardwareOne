@@ -234,6 +234,7 @@ function boot(seed, logBodies, commandReplies) {
 
     var windowStub = {
         __cliPoller: null,
+        location: {href: ''},
         BondFs: {
             checkAvailable: function (callback) { callback(false); },
             exec: function (command, options) {
@@ -267,6 +268,10 @@ function boot(seed, logBodies, commandReplies) {
             if (!form || form.cmd !== expected.command) {
                 absorbed.push('expected command ' + expected.command + ', got ' +
                               (form && form.cmd));
+            }
+            if (expected.reject) {
+                // The real hw.postForm rejects a 401 with this error.
+                return P(new Error(expected.reject), true);
             }
             if (expected.pending) {
                 var pendingReply = new Deferred();
@@ -313,6 +318,7 @@ function boot(seed, logBodies, commandReplies) {
     return {
         storage: storage,
         elements: elements,
+        location: windowStub.location,
         headerReads: headerReads,
         posts: posts,
         bondedPosts: bondedPosts,
@@ -820,6 +826,75 @@ seqPage.runPollers();
 check('after a command the next poll asks for the whole mirror again',
       seqPage.logUrls[2] === '/api/cli/logs' && seqPage.probes.state().output === 'mirror two\n',
       seqPage.logUrls.join(',') + ' ' + JSON.stringify(seqPage.probes.state().output));
+
+/* #9: the mirror is admin-only. A non-admin's poll gets 403 and its body
+ * must never replace the terminal; the poller stops and the command replies
+ * from /api/cli stay on screen. */
+var nonAdmin = boot({}, [
+    {body: '{"success":false,"code":"admin_required","error":"Admin access required"}', help: null, status: 403}
+], [{command: 'status', help: 'inactive', body: 'ok\n'}]);
+nonAdmin.command('status');
+nonAdmin.runPollers();
+nonAdmin.runPollers();
+check('a 403 poll never puts its body in the terminal',
+      nonAdmin.probes.state().output.indexOf('Admin access required') === -1 &&
+      nonAdmin.probes.state().output.indexOf('ok') >= 0,
+      JSON.stringify(nonAdmin.probes.state().output));
+check('a 403 poll stops the poller',
+      nonAdmin.logUrls.length === 1, nonAdmin.logUrls.join(','));
+/* Any other 403 (a role read that failed) is not a verdict on the account:
+ * its body stays off the terminal and polling goes on. */
+var otherRefusal = boot({}, [
+    {body: '{"success":false,"code":"guest_forbidden"}', help: null, status: 403},
+    {body: 'mirror back\n', help: 'inactive', seq: '3'}
+], []);
+otherRefusal.runPollers();
+check('another 403 keeps polling and shows no body',
+      otherRefusal.logUrls.length === 2 &&
+      otherRefusal.probes.state().output === 'mirror back\n',
+      otherRefusal.logUrls.join(',') + ' ' + JSON.stringify(otherRefusal.probes.state().output));
+
+/* #41: a non-admin's clear leaves the shared mirror alone; the reply's clear
+ * sequence still empties that page's own terminal. */
+var nonAdminClear = boot({}, [
+    {body: '{"success":false,"code":"admin_required","error":"Admin access required"}', help: null, status: 403}
+], [{command: 'status', help: 'inactive', body: 'ok\n'},
+    {command: 'clear', help: 'inactive', body: CLEAR + 'Screen cleared.'}]);
+nonAdminClear.command('status');
+nonAdminClear.command('clear');
+check('a non-admin clear empties its own terminal',
+      nonAdminClear.probes.state().output === 'Screen cleared.',
+      JSON.stringify(nonAdminClear.probes.state().output));
+
+/* #109: a 401 means this tab's own session ended (the user's own password
+ * change ends every web session). The page goes to /login and prints no
+ * reply body, whether the 401 arrives raw or as hw.postForm's auth_required. */
+var revokedRaw = boot({}, [''], [
+    {command: 'userchangepassword a b b', help: null, status: 401,
+     body: 'Error: web session changed.'}
+]);
+revokedRaw.command('userchangepassword a b b');
+check('a 401 command reply goes to the sign-in page',
+      revokedRaw.location.href === '/login' &&
+      revokedRaw.probes.state().output.indexOf('session changed') === -1 &&
+      revokedRaw.probes.state().output.indexOf('$ userchangepassword') >= 0,
+      revokedRaw.location.href + ' ' + JSON.stringify(revokedRaw.probes.state().output));
+var revokedHelper = boot({}, [''], [
+    {command: 'status', reject: 'auth_required'}
+]);
+revokedHelper.command('status');
+check('an auth_required rejection goes to the sign-in page with no error line',
+      revokedHelper.location.href === '/login' &&
+      revokedHelper.probes.state().output.indexOf('auth_required') === -1,
+      revokedHelper.location.href + ' ' + JSON.stringify(revokedHelper.probes.state().output));
+var otherFailure = boot({}, [''], [
+    {command: 'status', reject: 'network down'}
+]);
+otherFailure.command('status');
+check('another failure stays on the page and prints its error',
+      otherFailure.location.href === '' &&
+      otherFailure.probes.state().output.indexOf('Error: network down') >= 0,
+      JSON.stringify(otherFailure.probes.state().output));
 
 check('page callbacks threw no exceptions', absorbed.length === 0,
       absorbed.join(' | '));

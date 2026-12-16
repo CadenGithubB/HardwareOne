@@ -2,9 +2,9 @@
 
 // System_NvsSchema.h - the "schema" key of each HardwareOne NVS namespace.
 //
-// Every namespace this firmware owns (bootstate, hw1cap, hw1bootdbg, hw1wipe)
-// holds a u8 key "schema" with the value kSchema, written the first time the
-// namespace is opened for writing. Keys are only ever added under that number
+// Every namespace this firmware owns (bootstate, hw1cap, hw1bootdbg, hw1wipe,
+// hw1devkey) holds a u8 key "schema" with the value kSchema, written the first
+// time the namespace is opened for writing. Keys are only ever added under that number
 // (the same rule as the JSON state files, System_ConfigLoad.h). A higher value
 // means a newer release owns the namespace: this firmware still reads the keys
 // it knows, but writes nothing there. The namespace is named once per boot on

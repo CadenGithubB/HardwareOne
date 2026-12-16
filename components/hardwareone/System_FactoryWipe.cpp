@@ -11,7 +11,7 @@
 #include "System_NvsSchema.h"  // the namespace's schema key: a newer one is not written
 #include "System_BootState.h"
 #include "System_Filesystem.h"  // kLittleFsPartitionLabel
-#include "System_OTASafety.h"   // otaSafetyEraseNvsForFactoryWipe
+#include "System_OTASafety.h"   // otaSafetyEraseNvsForFactoryWipe, otaSafetyPartitionIsBlank
 
 namespace {
 
@@ -144,13 +144,16 @@ struct FlashOps {
     }
     (void)nvs_flash_deinit();
     const esp_err_t erased = otaSafetyEraseNvsForFactoryWipe(part);
+    // Read back before init writes fresh page headers: an erase that reported
+    // OK but left bytes behind must not count as a full wipe.
+    const bool blank = erased == ESP_OK && otaSafetyPartitionIsBlank(part);
     const esp_err_t ready = nvs_flash_init();
-    if (erased != ESP_OK || ready != ESP_OK) {
-      Serial.printf("[WIPE] NVS erase 0x%x, init 0x%x\n",
-                    static_cast<unsigned>(erased), static_cast<unsigned>(ready));
+    if (!blank || ready != ESP_OK) {
+      Serial.printf("[WIPE] NVS erase 0x%x, blank %d, init 0x%x\n",
+                    static_cast<unsigned>(erased), blank ? 1 : 0, static_cast<unsigned>(ready));
     }
     if (ready == ESP_OK) restoreAccountIdMark();
-    return erased == ESP_OK;
+    return blank;
   }
 
   void restoreAccountIdMark() {

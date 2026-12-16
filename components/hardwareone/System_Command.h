@@ -100,6 +100,8 @@ struct ModuleInfo {
 class CommandArgs {
 public:
   explicit CommandArgs(const String& input);
+  // Wipes raw_ and the tokens: the line may carry a password.
+  ~CommandArgs();
 
   // Positional access (0-indexed)
   const String& arg(int index) const;     // empty string if out of range
